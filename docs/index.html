@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#09090b" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Curious Byte — Production Studio</title>
+  <link rel="icon" type="image/png" href="./favicon.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css?v=1" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Header -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark">
+          <img src="./cb-logo.png" alt="Curious Byte logo" class="brand-logo" />
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1 class="brand-title">Curious Byte</h1>
+            <span id="factory-state-pill" class="state-pill state-stopped">Idle</span>
+          </div>
+          <p class="brand-sub">Web production studio <span class="brand-slash">/</span> 1080×1920 <span class="brand-slash">/</span> 30 fps</p>
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <button id="btn-start" class="btn btn-control" onclick="factoryAction('start')">Start Auto</button>
+        <button id="btn-pause" class="btn btn-control" onclick="factoryAction('pause')">Pause</button>
+        <button id="btn-resume" class="btn btn-control" onclick="factoryAction('resume')">Resume</button>
+        <button id="btn-stop" class="btn btn-quiet" onclick="factoryAction('stop')">Stop</button>
+        <div class="divider-v" aria-hidden="true"></div>
+        <button id="btn-generate" class="btn btn-primary" onclick="openGenerateModal()">Generate Short</button>
+        <button id="btn-upload-queue" class="btn btn-control" onclick="triggerUploadQueue()">Upload Queue</button>
+        <button id="btn-reports" class="btn btn-control" onclick="openReportsModal()">Reports</button>
+      </div>
+    </header>
+
+    <!-- System Telemetry Strip -->
+    <section class="health-strip">
+      <div class="health-chip">
+        <span class="dot ok" id="dot-engine"></span>
+        <span>Engine <strong id="lbl-engine">Browser standalone</strong></span>
+      </div>
+      <div class="health-chip">
+        <span class="dot" id="dot-voice"></span>
+        <span>Neural Voice <strong id="lbl-voice">Ready</strong></span>
+      </div>
+      <div class="health-chip">
+        <span class="dot" id="dot-yt"></span>
+        <span>YouTube API <strong id="lbl-yt">Not configured</strong></span>
+      </div>
+      <div class="health-chip">
+        <span>Auto-publish <strong id="lbl-autopub">Manual approval</strong></span>
+      </div>
+      <div class="health-chip right">
+        <button class="btn-link" onclick="openYouTubeModal()">YouTube &amp; AI Setup</button>
+      </div>
+    </section>
+
+    <!-- Active Render Progress -->
+    <section id="render-banner" class="render-banner hidden">
+      <div class="render-banner-top">
+        <span id="render-stage-text">Preparing production...</span>
+        <span id="render-pct-text">0%</span>
+      </div>
+      <div class="progress-track">
+        <div id="render-progress-fill" class="progress-fill"></div>
+      </div>
+    </section>
+
+    <!-- Unified KPI Ledger -->
+    <section class="kpi-grid">
+      <div class="kpi-cell kpi-lead">
+        <span class="kpi-label">Total produced</span>
+        <span class="kpi-value" id="kpi-produced">0</span>
+        <span class="kpi-foot" id="kpi-qc">QC Passed: 0</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Uploaded</span>
+        <span class="kpi-value" id="kpi-uploaded">0</span>
+        <span class="kpi-foot" id="kpi-today-uploads">Today: 0</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">In queue</span>
+        <span class="kpi-value" id="kpi-queue">0</span>
+        <span class="kpi-foot" id="kpi-avg-dur">Avg Duration: 0s</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Failed or rejected</span>
+        <span class="kpi-value" id="kpi-failed">0</span>
+        <span class="kpi-foot">Auto-retry guarded</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Channel views</span>
+        <span class="kpi-value" id="kpi-views">--</span>
+        <span class="kpi-foot" id="kpi-channel-name">Not connected</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Subscribers</span>
+        <span class="kpi-value" id="kpi-subs">--</span>
+        <span class="kpi-foot" id="kpi-likes">Likes: --</span>
+      </div>
+    </section>
+
+    <!-- Main Operations Workspace -->
+    <main class="main-grid">
+      <!-- Left: Production Roster -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Production roster</h2>
+          <span class="meta-text">11 roles</span>
+        </div>
+        <div id="agents-list" class="agents-list"></div>
+      </section>
+
+      <!-- Center: Real-time Production Console -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Production console</h2>
+          <span class="meta-text" id="log-count">0 events</span>
+        </div>
+        <div id="activity-feed" class="activity-feed"></div>
+      </section>
+
+      <!-- Right: Schedule & Policy -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Studio policy</h2>
+          <span class="meta-text">On-device</span>
+        </div>
+        <form id="settings-form" class="settings-form" onsubmit="saveSettings(event)">
+          <div class="field-row">
+            <label for="set-vpd">Batch target / session</label>
+            <input type="number" id="set-vpd" min="1" max="12" value="3" />
+          </div>
+          <div class="field-row">
+            <label for="set-limit">Daily upload limit</label>
+            <input type="number" id="set-limit" min="1" max="12" value="3" />
+          </div>
+          <div class="field-row">
+            <label for="set-privacy">Privacy status</label>
+            <select id="set-privacy">
+              <option value="public">Public</option>
+              <option value="unlisted" selected>Unlisted</option>
+              <option value="private">Private</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label for="set-voice">English neural voice</label>
+            <select id="set-voice">
+              <option value="en_US-ryan-low">Ryan (US Male · Fast)</option>
+              <option value="en_US-lessac-medium">Lessac (US Clear)</option>
+              <option value="en_US-amy-low">Amy (US Female · Fast)</option>
+              <option value="en_GB-alan-low">Alan (British Male · Fast)</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label for="set-fps">Export frame rate</label>
+            <select id="set-fps">
+              <option value="30" selected>30 fps (Standard Shorts)</option>
+              <option value="24">24 fps (Mobile fast)</option>
+            </select>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="set-autopub" />
+            <span>Auto-upload to YouTube after QC (requires sign-in)</span>
+          </label>
+          <button type="submit" class="btn btn-primary full-width">Save Policy</button>
+        </form>
+        <div class="schedule-box">
+          <h3>Active capabilities</h3>
+          <div class="schedule-slots">
+            <span class="slot-pill">Wikipedia Facts</span>
+            <span class="slot-pill">Wikimedia CC0</span>
+            <span class="slot-pill">Piper Neural TTS</span>
+            <span class="slot-pill">1080×1920 Karaoke</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Video History Ledger -->
+    <section class="panel history-panel">
+      <div class="panel-head">
+        <h2>Production ledger</h2>
+        <button class="btn btn-control btn-sm" onclick="refreshUI()">Refresh</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Topic &amp; niche</th>
+              <th>Status &amp; stage</th>
+              <th>Duration</th>
+              <th>QC</th>
+              <th>YouTube</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <!-- Generate Video Modal -->
+  <div id="modal-generate" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Generate Curious Byte Short</h3>
+        <button class="btn-close" onclick="closeModal('modal-generate')" aria-label="Close">&times;</button>
+      </div>
+      <form onsubmit="submitGenerate(event)">
+        <div class="field-col">
+          <label for="gen-niche">Niche (auto for balanced rotation)</label>
+          <select id="gen-niche">
+            <option value="">Auto-select best niche</option>
+            <option value="Interesting Facts">Interesting Facts</option>
+            <option value="Science">Science</option>
+            <option value="Technology">Technology</option>
+            <option value="History">History</option>
+            <option value="Psychology">Psychology</option>
+            <option value="Amazing Knowledge">Amazing Knowledge</option>
+          </select>
+        </div>
+        <div class="field-col">
+          <label for="gen-topic">Topic hint (optional)</label>
+          <input type="text" id="gen-topic" placeholder="Voyager 1 golden record" />
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="gen-autoupload" />
+          <span>Upload to YouTube automatically after QC passes</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-control" onclick="closeModal('modal-generate')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Start Production</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Reports Modal -->
+  <div id="modal-reports" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>Daily production reports</h3>
+        <div class="modal-head-actions">
+          <button class="btn btn-primary btn-sm" onclick="generateReportNow()">Compile Report</button>
+          <button class="btn-close" onclick="closeModal('modal-reports')" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div id="reports-container" class="reports-container"></div>
+    </div>
+  </div>
+
+  <!-- YouTube & AI Setup Modal -->
+  <div id="modal-youtube" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>YouTube OAuth &amp; AI Settings</h3>
+        <button class="btn-close" onclick="closeModal('modal-youtube')" aria-label="Close">&times;</button>
+      </div>
+      <p class="muted-note">
+        Credentials stay only inside this browser's local storage. For direct YouTube uploads from this website,
+        create an OAuth Web Client ID in Google Cloud Console and add Authorized JavaScript Origin:
+        <code id="origin-display">https://curiousbyte8-rgb.github.io</code>
+      </p>
+      <div class="field-col">
+        <label for="yt-client-id">Google OAuth 2.0 Web Client ID</label>
+        <input type="text" id="yt-client-id" placeholder="1234567890-abcdef.apps.googleusercontent.com" />
+      </div>
+      <div class="field-col">
+        <label for="gemini-api-key">Optional Gemini API key (for custom script polish; works free without it)</label>
+        <input type="password" id="gemini-api-key" placeholder="AIza..." />
+      </div>
+      <div class="oauth-actions">
+        <button class="btn btn-control" onclick="saveCredentialsConfig()">Save Config</button>
+        <button class="btn btn-primary" onclick="connectYouTubeGIS()">Sign in with Google</button>
+        <button class="btn btn-control" onclick="syncYouTubeStats()">Sync Channel</button>
+        <button class="btn btn-quiet" onclick="disconnectYouTube()">Disconnect</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Video Preview Modal -->
+  <div id="modal-preview" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="preview-title">Short preview</h3>
+        <button class="btn-close" onclick="closePreview()" aria-label="Close">&times;</button>
+      </div>
+      <div class="preview-wrap">
+        <video id="preview-video" controls playsinline preload="metadata"></video>
+      </div>
+      <div id="preview-seo" class="seo-preview-box"></div>
+      <p id="preview-status" class="muted-note">Loading video stream</p>
+      <div class="modal-actions">
+        <a id="preview-download" class="btn btn-control btn-sm" href="#" download>Download Video</a>
+        <button id="preview-upload-btn" class="btn btn-primary btn-sm" onclick="uploadPreviewJob()">Upload to YouTube</button>
+        <button class="btn btn-quiet btn-sm" onclick="closePreview()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-area" class="toast-area"></div>
+  <script type="module" src="./app.js?v=1"></script>
+</body>
+</html>
