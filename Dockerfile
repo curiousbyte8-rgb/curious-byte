@@ -17,7 +17,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
-RUN mkdir -p data/renders data/temp data/secrets data/media data/reports data/logs
+RUN mkdir -p data/renders data/temp data/secrets data/media data/reports data/logs && chmod -R 777 data
 
 EXPOSE 8088
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8088} --proxy-headers --forwarded-allow-ips='*'"]
