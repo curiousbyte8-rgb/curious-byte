@@ -645,11 +645,47 @@ export async function buildSceneVisuals(niche, topic, scenes, targetWidth = 720)
 }
 
 let piperModulePromise = null;
+let cachedTtsSession = null;
+let cachedTtsVoiceId = "";
+
 async function getPiperModule() {
   if (!piperModulePromise) {
-    piperModulePromise = import("https://cdn.jsdelivr.net/npm/@mintplex-labs/piper-tts-web@1.0.5/+esm");
+    piperModulePromise = import("https://cdn.jsdelivr.net/npm/@mintplex-labs/piper-tts-web@1.0.5/dist/piper-tts-web.js");
   }
   return piperModulePromise;
+}
+
+export async function preloadPiperVoice(voiceId, onProgress) {
+  const piper = await getPiperModule();
+  if (cachedTtsSession && cachedTtsVoiceId === voiceId) {
+    return cachedTtsSession;
+  }
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const session = await piper.TtsSession.create({
+        voiceId,
+        wasmPaths: {
+          onnxWasm: "https://cdnjs.cloudflare.com/ajax/libs/onnxruntime-web/1.18.0/",
+          piperData: "https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.data",
+          piperWasm: "https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.wasm",
+        },
+        progress: (p) => {
+          if (onProgress && p?.total) {
+            const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
+            onProgress(pct);
+          }
+        },
+      });
+      cachedTtsSession = session;
+      cachedTtsVoiceId = voiceId;
+      return session;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  }
+  throw lastErr || new Error("Piper voice load failed");
 }
 
 function buildBeatWordTimings(text, startSec, durationSec) {
@@ -692,23 +728,14 @@ function groupSubtitles(wordTimings, maxWords = 3) {
 }
 
 export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBeatProgress, onWarning) {
-  let piper = null;
   let session = null;
   try {
-    piper = await getPiperModule();
-    if (piper?.TtsSession?.create) {
-      session = await piper.TtsSession.create({
-        voiceId,
-        progress: (p) => {
-          if (onBeatProgress && p?.total) {
-            const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
-            onBeatProgress(0, scenes.length, `Downloading neural voice (${pct}%)`);
-          }
-        },
-      });
-    }
+    session = await preloadPiperVoice(voiceId, (pct) => {
+      if (onBeatProgress) {
+        onBeatProgress(0, scenes.length, `Downloading neural voice (${pct}%)`);
+      }
+    });
   } catch (initErr) {
-    piper = null;
     session = null;
     if (onWarning) onWarning(`Piper TTS init failed: ${initErr?.message || initErr}`);
   }
@@ -724,16 +751,9 @@ export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBea
     const text = scenes[i].caption || "";
     let decoded = null;
 
-    if ((session || piper) && text) {
+    if (session && text) {
       try {
-        const wavBlob = session
-          ? await session.predict(text)
-          : await piper.predict({ text, voiceId }, (p) => {
-              if (onBeatProgress && p?.total) {
-                const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
-                onBeatProgress(i, scenes.length, `Downloading neural voice (${pct}%)`);
-              }
-            });
+        const wavBlob = await session.predict(text);
         const arrBuf = await wavBlob.arrayBuffer();
         decoded = await audioCtx.decodeAudioData(arrBuf);
         neuralActive = true;

@@ -5,6 +5,7 @@ import {
   checkFacts,
   generateScript,
   generateSEO,
+  preloadPiperVoice,
   renderVerticalShort,
   researchTopic,
   runQualityControl,
@@ -328,6 +329,40 @@ window.saveSettings = (e) => {
   readSettingsFromForm(true);
   addLog(`Studio policy saved (${state.settings.resolution} @ ${state.settings.fps}fps, ${state.settings.voiceId}).`, "INFO", "ceo_director");
   showToast("Studio policy saved.");
+};
+
+window.testNeuralVoice = async () => {
+  const btn = document.getElementById("btn-test-voice");
+  const audioCtx = ensureAudioContext();
+  readSettingsFromForm(false);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Loading...";
+  }
+  try {
+    setRenderBanner(true, `Preparing ${state.settings.voiceId} neural voice...`, 10);
+    const session = await preloadPiperVoice(state.settings.voiceId, (pct) => {
+      setRenderBanner(true, `Downloading ${state.settings.voiceId} (${pct}%)`, pct);
+    });
+    const wavBlob = await session.predict("Curious Byte neural voice is ready for production.");
+    const arrBuf = await wavBlob.arrayBuffer();
+    const decoded = await audioCtx.decodeAudioData(arrBuf);
+    const src = audioCtx.createBufferSource();
+    src.buffer = decoded;
+    src.connect(audioCtx.destination);
+    src.start();
+    addLog(`Neural voice "${state.settings.voiceId}" cached & verified.`, "SUCCESS", "voice_generator");
+    showToast("Voice ready & playing!");
+  } catch (err) {
+    addLog(`Voice test failed: ${err.message}`, "ERROR", "voice_generator");
+    showToast(`Voice test failed: ${err.message}`);
+  } finally {
+    setRenderBanner(false);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Test Voice";
+    }
+  }
 };
 
 window.saveCredentialsConfig = () => {
@@ -906,7 +941,7 @@ window.refreshUI = () => {
 
 window.addEventListener("DOMContentLoaded", async () => {
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js").then((reg) => reg.update()).catch(() => {});
   }
   try {
     const authRaw = localStorage.getItem(STORAGE_KEY_AUTH);

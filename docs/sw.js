@@ -1,10 +1,11 @@
-const CACHE_NAME = "curious-byte-web-v2";
+const CACHE_NAME = "curious-byte-web-v3";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
   "./engine.js",
+  "./ort-shim.js",
   "./manifest.webmanifest",
   "./cb-logo.png",
   "./favicon.png",
