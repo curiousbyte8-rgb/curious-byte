@@ -332,10 +332,10 @@ function buildGroundedScript(strategy) {
   const hook = hooks[seed % hooks.length].replace(/\{topic\}/g, topic);
   const intro = sents[0];
   const story = sents.slice(1, 3).join(" ");
-  const bridge = REVELATION_BRIDGES[(seed >> 3) % REVELATION_BRIDGES.length];
+  const bridge = REVELATION_BRIDGES[(seed >>> 3) % REVELATION_BRIDGES.length] || REVELATION_BRIDGES[0];
   const revCore = sents[3] || sents[sents.length - 1];
   let revelation = `${bridge} ${revCore}`;
-  const ending = ENDING_TEMPLATES[(seed >> 5) % ENDING_TEMPLATES.length].replace(/\{topic\}/g, topic);
+  const ending = (ENDING_TEMPLATES[(seed >>> 5) % ENDING_TEMPLATES.length] || ENDING_TEMPLATES[0]).replace(/\{topic\}/g, topic);
 
   let narration = [hook, intro, story, revelation, ending].join(" ");
   let words = narration.split(/\s+/);
@@ -531,16 +531,29 @@ async function fetchWikimediaCandidates(query, limit = 6) {
   return list;
 }
 
-async function loadImageBitmapFromUrl(url) {
+async function loadImageBitmapFromUrl(url, targetWidth = 960) {
   try {
     const resp = await fetch(url, { mode: "cors" });
     if (!resp.ok) return null;
     const blob = await resp.blob();
     if (blob.size < 6000) return null;
-    const bmp = await createImageBitmap(blob);
+    let bmp = await createImageBitmap(blob);
     if (bmp.width < 400 || bmp.height < 300) {
       bmp.close();
       return null;
+    }
+    // Downscale huge Wikimedia originals immediately to prevent mobile browser OOM crashes
+    if (bmp.width > targetWidth * 1.4 || bmp.height > targetWidth * 2.2) {
+      try {
+        const scale = Math.min((targetWidth * 1.2) / bmp.width, (targetWidth * 2.0) / bmp.height);
+        const rw = Math.max(400, Math.round(bmp.width * scale));
+        const rh = Math.max(300, Math.round(bmp.height * scale));
+        const resized = await createImageBitmap(bmp, { resizeWidth: rw, resizeHeight: rh, resizeQuality: "medium" });
+        bmp.close();
+        bmp = resized;
+      } catch {
+        // Keep original bitmap if browser lacks resize options
+      }
     }
     return bmp;
   } catch {
@@ -548,7 +561,7 @@ async function loadImageBitmapFromUrl(url) {
   }
 }
 
-export async function buildSceneVisuals(niche, topic, scenes) {
+export async function buildSceneVisuals(niche, topic, scenes, targetWidth = 720) {
   const seenQ = new Set();
   const uniqueQ = [];
   for (const sc of scenes) {
@@ -604,7 +617,7 @@ export async function buildSceneVisuals(niche, topic, scenes) {
     let desc = "";
 
     for (const item of scored.slice(0, 3)) {
-      const bmp = await loadImageBitmapFromUrl(item.cand.imgUrl);
+      const bmp = await loadImageBitmapFromUrl(item.cand.imgUrl, targetWidth);
       if (bmp) {
         usedUrls.add(item.cand.imgUrl);
         bitmap = bmp;
@@ -678,12 +691,26 @@ function groupSubtitles(wordTimings, maxWords = 3) {
   return cues;
 }
 
-export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBeatProgress) {
+export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBeatProgress, onWarning) {
   let piper = null;
+  let session = null;
   try {
     piper = await getPiperModule();
-  } catch {
+    if (piper?.TtsSession?.create) {
+      session = await piper.TtsSession.create({
+        voiceId,
+        progress: (p) => {
+          if (onBeatProgress && p?.total) {
+            const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
+            onBeatProgress(0, scenes.length, `Downloading neural voice (${pct}%)`);
+          }
+        },
+      });
+    }
+  } catch (initErr) {
     piper = null;
+    session = null;
+    if (onWarning) onWarning(`Piper TTS init failed: ${initErr?.message || initErr}`);
   }
 
   const beatBuffers = [];
@@ -691,24 +718,31 @@ export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBea
   const allWords = [];
   let cursorSec = 0.25;
   let neuralActive = false;
+  let loggedPredictErr = false;
 
   for (let i = 0; i < scenes.length; i++) {
     const text = scenes[i].caption || "";
     let decoded = null;
 
-    if (piper && text) {
+    if ((session || piper) && text) {
       try {
-        const wavBlob = await piper.predict({ text, voiceId }, (p) => {
-          if (onBeatProgress && p?.total) {
-            const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
-            onBeatProgress(i, scenes.length, `Downloading neural voice (${pct}%)`);
-          }
-        });
+        const wavBlob = session
+          ? await session.predict(text)
+          : await piper.predict({ text, voiceId }, (p) => {
+              if (onBeatProgress && p?.total) {
+                const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
+                onBeatProgress(i, scenes.length, `Downloading neural voice (${pct}%)`);
+              }
+            });
         const arrBuf = await wavBlob.arrayBuffer();
         decoded = await audioCtx.decodeAudioData(arrBuf);
         neuralActive = true;
-      } catch {
+      } catch (predErr) {
         decoded = null;
+        if (!loggedPredictErr && onWarning) {
+          loggedPredictErr = true;
+          onWarning(`Piper TTS synthesis failed: ${predErr?.message || predErr}`);
+        }
       }
     }
 
@@ -741,30 +775,29 @@ export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBea
   };
 }
 
-function drawRoundedBadge(ctx, x, y, r, stepNum) {
+function drawRoundedBadge(ctx, x, y, r, stepNum, scale = 1) {
   ctx.save();
   ctx.beginPath();
   ctx.arc(x, y, r, 0, Math.PI * 2);
   ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
   ctx.fill();
-  ctx.lineWidth = 9;
+  ctx.lineWidth = Math.max(4, Math.round(9 * scale));
   ctx.strokeStyle = "#facc15";
   ctx.stroke();
 
-  ctx.font = '700 84px "Poppins", sans-serif';
+  ctx.font = `700 ${Math.round(84 * scale)}px "Poppins", sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.lineWidth = 8;
+  ctx.lineWidth = Math.max(3, Math.round(8 * scale));
   ctx.strokeStyle = "#0f172a";
-  ctx.strokeText(stepNum, x, y + 3);
+  ctx.strokeText(stepNum, x, y + 3 * scale);
   ctx.fillStyle = "#facc15";
-  ctx.fillText(stepNum, x, y + 3);
+  ctx.fillText(stepNum, x, y + 3 * scale);
   ctx.restore();
 }
 
-function drawSceneFrame(ctx, asset, niche, topic, sceneIndex, localTime, segDuration, activeCue, elapsed) {
-  const W = 1080;
-  const H = 1920;
+function drawSceneFrame(ctx, W, H, asset, niche, topic, sceneIndex, localTime, segDuration, activeCue, elapsed) {
+  const s = W / 1080;
   const palette = NICHE_PALETTES[niche] || NICHE_PALETTES["Amazing Knowledge"];
   const [topRgb, botRgb, accent] = palette;
 
@@ -797,87 +830,123 @@ function drawSceneFrame(ctx, asset, niche, topic, sceneIndex, localTime, segDura
 
     ctx.save();
     ctx.strokeStyle = `rgba(${accent[0]},${accent[1]},${accent[2]},0.45)`;
-    ctx.lineWidth = 6;
+    ctx.lineWidth = Math.max(3, Math.round(6 * s));
     const cx = W / 2;
-    const cy = H / 2 - 80;
+    const cy = H / 2 - 80 * s;
     for (let r = 0; r < 4; r++) {
       ctx.beginPath();
-      ctx.arc(cx, cy, 140 + r * 95 + (localTime * 12) % 30, 0, Math.PI * 2);
+      ctx.arc(cx, cy, (140 + r * 95 + (localTime * 12) % 30) * s, 0, Math.PI * 2);
       ctx.stroke();
     }
     ctx.restore();
   }
 
-  // Smooth fade-in on scene enter
   if (localTime < 0.16) {
     ctx.fillStyle = `rgba(0, 0, 0, ${1 - localTime / 0.16})`;
     ctx.fillRect(0, 0, W, H);
   }
 
-  // Top & bottom vignette for clear legibility
-  const topVig = ctx.createLinearGradient(0, 0, 0, 400);
+  const topVig = ctx.createLinearGradient(0, 0, 0, 400 * s);
   topVig.addColorStop(0, "rgba(6, 10, 18, 0.72)");
   topVig.addColorStop(1, "rgba(6, 10, 18, 0)");
   ctx.fillStyle = topVig;
-  ctx.fillRect(0, 0, W, 400);
+  ctx.fillRect(0, 0, W, 400 * s);
 
-  const botVig = ctx.createLinearGradient(0, H - 760, 0, H);
+  const botVig = ctx.createLinearGradient(0, H - 760 * s, 0, H);
   botVig.addColorStop(0, "rgba(6, 10, 18, 0)");
   botVig.addColorStop(1, "rgba(6, 10, 18, 0.84)");
   ctx.fillStyle = botVig;
-  ctx.fillRect(0, H - 760, W, 760);
+  ctx.fillRect(0, H - 760 * s, W, 760 * s);
 
   // Step number badge top-left
-  drawRoundedBadge(ctx, 145, 190, 72, String(sceneIndex + 1));
+  drawRoundedBadge(ctx, 145 * s, 190 * s, 72 * s, String(sceneIndex + 1), s);
 
   // Niche label top-right
   ctx.save();
-  ctx.font = '700 38px "Poppins", sans-serif';
+  ctx.font = `700 ${Math.round(38 * s)}px "Poppins", sans-serif`;
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
-  ctx.lineWidth = 8;
+  ctx.lineWidth = Math.max(4, Math.round(8 * s));
   ctx.strokeStyle = "rgba(8, 12, 20, 0.9)";
-  ctx.strokeText(niche.toUpperCase(), W - 72, 190);
+  ctx.strokeText(niche.toUpperCase(), W - 72 * s, 190 * s);
   ctx.fillStyle = "#f8fafc";
-  ctx.fillText(niche.toUpperCase(), W - 72, 190);
+  ctx.fillText(niche.toUpperCase(), W - 72 * s, 190 * s);
   ctx.restore();
 
-  // Centered focal 2-3 word headline
+  // Centered focal 2-3 word headline (auto-fit so it never clips)
   const focal = String(asset.headline || topic).split(/\s+/).slice(0, 4).join(" ").toUpperCase();
   ctx.save();
-  ctx.font = '700 62px "Poppins", sans-serif';
+  let headFont = Math.round(62 * s);
+  ctx.font = `700 ${headFont}px "Poppins", sans-serif`;
+  while (ctx.measureText(focal).width > W * 0.86 && headFont > Math.round(32 * s)) {
+    headFont -= 4;
+    ctx.font = `700 ${headFont}px "Poppins", sans-serif`;
+  }
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.lineWidth = 14;
+  ctx.lineWidth = Math.max(6, Math.round(14 * s));
   ctx.strokeStyle = "#000000";
-  ctx.strokeText(focal, W / 2, 1010);
+  ctx.strokeText(focal, W / 2, 1010 * s);
   ctx.fillStyle = "#ffffff";
-  ctx.fillText(focal, W / 2, 1010);
+  ctx.fillText(focal, W / 2, 1010 * s);
   ctx.restore();
 
-  // Karaoke Subtitle Highlight (#D5FF40 spoken word over #FFFFFF)
+  // Karaoke Subtitle Highlight (#D5FF40 spoken word over #FFFFFF), auto-fit/wrapped to stay inside frame
   if (activeCue && activeCue.words.length) {
     ctx.save();
-    ctx.font = '800 76px "Poppins", sans-serif';
-    ctx.textBaseline = "middle";
-    const gap = 22;
+    let subSize = Math.round(74 * s);
+    let gap = Math.round(20 * s);
+    const maxLineW = W * 0.86;
     const upperWords = activeCue.words.map((w) => w.text.toUpperCase());
-    const widths = upperWords.map((t) => ctx.measureText(t).width);
-    const totalW = widths.reduce((a, b) => a + b, 0) + gap * (widths.length - 1);
-    let x = Math.max(60, (W - totalW) / 2);
-    const y = 1400;
 
-    for (let wi = 0; wi < activeCue.words.length; wi++) {
-      const wObj = activeCue.words[wi];
-      const text = upperWords[wi];
-      const spoken = elapsed >= wObj.start;
-      ctx.lineWidth = 14;
-      ctx.strokeStyle = "#000000";
-      ctx.strokeText(text, x, y);
-      ctx.fillStyle = spoken ? "#d5ff40" : "#ffffff";
-      ctx.fillText(text, x, y);
-      x += widths[wi] + gap;
+    const measureTotal = (size, g) => {
+      ctx.font = `800 ${size}px "Poppins", sans-serif`;
+      return upperWords.reduce((acc, t) => acc + ctx.measureText(t).width, 0) + g * Math.max(0, upperWords.length - 1);
+    };
+
+    while (measureTotal(subSize, gap) > maxLineW && subSize > Math.round(46 * s)) {
+      subSize -= 4;
+      gap = Math.max(10, Math.round(subSize * 0.27));
     }
+
+    ctx.font = `800 ${subSize}px "Poppins", sans-serif`;
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = Math.max(6, Math.round(14 * s));
+    ctx.strokeStyle = "#000000";
+
+    // Build 1 or 2 lines if still wider than maxLineW
+    const lines = [];
+    let currentLine = [];
+    let currentW = 0;
+    for (let wi = 0; wi < activeCue.words.length; wi++) {
+      const wW = ctx.measureText(upperWords[wi]).width;
+      const nextW = currentLine.length ? currentW + gap + wW : wW;
+      if (currentLine.length && nextW > maxLineW) {
+        lines.push(currentLine);
+        currentLine = [{ word: activeCue.words[wi], upper: upperWords[wi], width: wW }];
+        currentW = wW;
+      } else {
+        currentLine.push({ word: activeCue.words[wi], upper: upperWords[wi], width: wW });
+        currentW = nextW;
+      }
+    }
+    if (currentLine.length) lines.push(currentLine);
+
+    const lineHeight = subSize * 1.18;
+    const startY = 1400 * s - ((lines.length - 1) * lineHeight) / 2;
+
+    lines.forEach((lineItems, li) => {
+      const lineTotalW = lineItems.reduce((a, it) => a + it.width, 0) + gap * Math.max(0, lineItems.length - 1);
+      let x = Math.max(40 * s, (W - lineTotalW) / 2);
+      const y = startY + li * lineHeight;
+      for (const item of lineItems) {
+        const spoken = elapsed >= item.word.start;
+        ctx.strokeText(item.upper, x, y);
+        ctx.fillStyle = spoken ? "#d5ff40" : "#ffffff";
+        ctx.fillText(item.upper, x, y);
+        x += item.width + gap;
+      }
+    });
     ctx.restore();
   }
 }
@@ -932,12 +1001,15 @@ export async function renderVerticalShort({
   assets,
   voiceData,
   audioCtx,
-  fps = 30,
+  width = 720,
+  height = 1280,
+  fps = 24,
+  shouldStop = null,
   onProgress,
 }) {
   const canvas = document.createElement("canvas");
-  canvas.width = 1080;
-  canvas.height = 1920;
+  canvas.width = width;
+  canvas.height = height;
   const ctx = canvas.getContext("2d", { alpha: false });
 
   if (audioCtx.state === "suspended") {
@@ -946,7 +1018,7 @@ export async function renderVerticalShort({
 
   const dest = audioCtx.createMediaStreamDestination();
   const voiceGain = audioCtx.createGain();
-  voiceGain.gain.value = 1.15;
+  voiceGain.gain.value = 1.25;
   voiceGain.connect(dest);
 
   const startCtxTime = audioCtx.currentTime + 0.12;
@@ -974,9 +1046,10 @@ export async function renderVerticalShort({
     "video/webm",
   ];
   const selectedMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+  const bitrate = width <= 720 ? 1_800_000 : 3_200_000;
   const recorder = new MediaRecorder(
     combinedStream,
-    selectedMime ? { mimeType: selectedMime, videoBitsPerSecond: 3_200_000 } : undefined
+    selectedMime ? { mimeType: selectedMime, videoBitsPerSecond: bitrate } : undefined
   );
 
   const chunks = [];
@@ -992,17 +1065,28 @@ export async function renderVerticalShort({
   }
 
   return new Promise((resolve, reject) => {
+    let aborted = false;
     recorder.onerror = (err) => reject(err?.error || new Error("MediaRecorder failed"));
     recorder.onstop = () => {
       combinedStream.getTracks().forEach((t) => t.stop());
+      if (aborted) {
+        reject(new Error("Production stopped by operator"));
+        return;
+      }
       const outType = selectedMime.includes("mp4") ? "video/mp4" : "video/webm";
       const blob = new Blob(chunks, { type: outType });
       resolve({ blob, mimeType: outType, duration: voiceData.totalDuration });
     };
 
-    recorder.start(250);
+    recorder.start(500);
     const intervalMs = Math.round(1000 / fps);
     const timer = setInterval(() => {
+      if (shouldStop && shouldStop()) {
+        aborted = true;
+        clearInterval(timer);
+        if (recorder.state !== "inactive") recorder.stop();
+        return;
+      }
       const elapsed = Math.max(0, audioCtx.currentTime - startCtxTime);
       let sIdx = sceneEnds.findIndex((endT) => elapsed < endT);
       if (sIdx === -1) sIdx = assets.length - 1;
@@ -1011,7 +1095,7 @@ export async function renderVerticalShort({
       const segDur = voiceData.sceneDurations[sIdx] || 4.0;
       const activeCue = voiceData.cues.find((c) => elapsed >= c.start && elapsed <= c.end) || null;
 
-      drawSceneFrame(ctx, assets[sIdx], niche, topic, sIdx, localTime, segDur, activeCue, elapsed);
+      drawSceneFrame(ctx, width, height, assets[sIdx], niche, topic, sIdx, localTime, segDur, activeCue, elapsed);
 
       if (onProgress) {
         const pct = Math.min(99, Math.round((elapsed / voiceData.totalDuration) * 100));
@@ -1021,7 +1105,7 @@ export async function renderVerticalShort({
       if (elapsed >= voiceData.totalDuration) {
         clearInterval(timer);
         if (onProgress) onProgress(100, voiceData.totalDuration, voiceData.totalDuration);
-        recorder.stop();
+        if (recorder.state !== "inactive") recorder.stop();
       }
     }, intervalMs);
   });

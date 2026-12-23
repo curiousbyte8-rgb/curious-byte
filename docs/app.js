@@ -21,7 +21,8 @@ const DEFAULT_SETTINGS = {
   dailyUploadLimit: 3,
   privacyStatus: "unlisted",
   voiceId: "en_US-ryan-low",
-  fps: 30,
+  resolution: "720x1280",
+  fps: 24,
   autoPublish: false,
   ytClientId: "",
   geminiApiKey: "",
@@ -102,6 +103,16 @@ async function idbGet(storeName, key) {
     const req = tx.objectStore(storeName).get(key);
     req.onsuccess = () => resolve(req.result || null);
     req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbDelete(storeName, key) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
   });
 }
 
@@ -286,23 +297,36 @@ window.submitGenerate = async (e) => {
   processQueueLoop();
 };
 
-window.saveSettings = (e) => {
-  e.preventDefault();
-  const autoPub = document.getElementById("set-autopub").checked;
+function parseResolution(resStr) {
+  if (resStr === "1080x1920") return { width: 1080, height: 1920 };
+  return { width: 720, height: 1280 };
+}
+
+function readSettingsFromForm(showFeedback = false) {
+  const autoPubEl = document.getElementById("set-autopub");
+  let autoPub = autoPubEl.checked;
   if (autoPub && !isYouTubeConnected()) {
-    document.getElementById("set-autopub").checked = false;
-    showToast("Sign in to YouTube first before enabling Auto-upload.");
-    return;
+    autoPub = false;
+    autoPubEl.checked = false;
+    if (showFeedback) {
+      showToast("Sign in to YouTube first before enabling Auto-upload (other settings saved).");
+    }
   }
   state.settings.batchTarget = Number(document.getElementById("set-vpd").value) || 3;
   state.settings.dailyUploadLimit = Number(document.getElementById("set-limit").value) || 3;
   state.settings.privacyStatus = document.getElementById("set-privacy").value || "unlisted";
   state.settings.voiceId = document.getElementById("set-voice").value || "en_US-ryan-low";
-  state.settings.fps = Number(document.getElementById("set-fps").value) || 30;
+  state.settings.resolution = document.getElementById("set-resolution").value || "720x1280";
+  state.settings.fps = Number(document.getElementById("set-fps").value) || 24;
   state.settings.autoPublish = autoPub;
   saveSettingsStorage();
   renderHealthStrip();
-  addLog("Studio policy saved.", "INFO", "ceo_director");
+}
+
+window.saveSettings = (e) => {
+  e.preventDefault();
+  readSettingsFromForm(true);
+  addLog(`Studio policy saved (${state.settings.resolution} @ ${state.settings.fps}fps, ${state.settings.voiceId}).`, "INFO", "ceo_director");
   showToast("Studio policy saved.");
 };
 
@@ -588,10 +612,11 @@ async function runSingleJob(spec) {
     if (!fc.passed) throw new Error(`Fact grounding below threshold (${fc.groundingScore})`);
     setAgent("fact_checker", "IDLE", `Grounded (${fc.groundingScore})`);
 
+    const { width, height } = parseResolution(state.settings.resolution);
     setRenderBanner(true, `Job #${job.id}: Scoring Wikimedia Commons images...`, 24);
     job.currentStage = "visual_designer";
     setAgent("visual_designer", "WORKING", "Fetching & scoring Wikimedia images");
-    assets = await buildSceneVisuals(job.niche, job.topic, script.scenes);
+    assets = await buildSceneVisuals(job.niche, job.topic, script.scenes, width);
     const realPhotos = assets.filter((a) => a.bitmap !== null).length;
     setAgent("visual_designer", "IDLE", `${realPhotos}/${assets.length} verified photos`);
     addLog(`Visuals matched: ${realPhotos}/${assets.length} Wikimedia photos`, "INFO", "visual_designer");
@@ -606,14 +631,22 @@ async function runSingleJob(spec) {
       (idx, total, msg) => {
         const pct = 35 + Math.round((idx / Math.max(1, total)) * 20);
         setRenderBanner(true, `Job #${job.id}: Voice beat ${idx}/${total} — ${msg}`, pct);
+      },
+      (warnMsg) => {
+        addLog(warnMsg, "WARNING", "voice_generator");
       }
     );
-    setAgent("voice_generator", "IDLE", `${voiceData.totalDuration}s (${voiceData.neuralActive ? "Piper Neural" : "Timed"})`);
-    addLog(`Audio ready (${voiceData.totalDuration}s, ${voiceData.cues.length} karaoke cues)`, "INFO", "voice_generator");
+    setAgent("voice_generator", "IDLE", `${voiceData.totalDuration}s (${voiceData.neuralActive ? "Piper Neural" : "Silent timed"})`);
+    addLog(
+      `Audio ready (${voiceData.totalDuration}s, ${voiceData.cues.length} cues, ${voiceData.neuralActive ? "Piper Neural" : "No voice audio"})`,
+      voiceData.neuralActive ? "INFO" : "WARNING",
+      "voice_generator"
+    );
 
-    setRenderBanner(true, `Job #${job.id}: Rendering 1080x1920 video...`, 55);
+    const fps = state.settings.fps || 24;
+    setRenderBanner(true, `Job #${job.id}: Rendering ${width}x${height} @ ${fps}fps video...`, 55);
     job.currentStage = "video_editor";
-    setAgent("video_editor", "WORKING", "Rendering 1080x1920 canvas & mixing audio");
+    setAgent("video_editor", "WORKING", `Rendering ${width}x${height} canvas & mixing audio`);
     const renderRes = await renderVerticalShort({
       niche: job.niche,
       topic: job.topic,
@@ -621,10 +654,13 @@ async function runSingleJob(spec) {
       assets,
       voiceData,
       audioCtx,
-      fps: state.settings.fps || 30,
+      width,
+      height,
+      fps,
+      shouldStop: () => state.factoryState === "STOPPED",
       onProgress: (pct, elapsed, total) => {
         const overall = 55 + Math.round((pct / 100) * 38);
-        setRenderBanner(true, `Job #${job.id}: Encoding 1080x1920 (${elapsed.toFixed(1)}s / ${total.toFixed(1)}s)`, overall);
+        setRenderBanner(true, `Job #${job.id}: Encoding ${width}x${height} (${elapsed.toFixed(1)}s / ${total.toFixed(1)}s)`, overall);
       },
     });
     setAgent("video_editor", "IDLE", `${(renderRes.blob.size / (1024 * 1024)).toFixed(2)} MB`);
@@ -792,6 +828,27 @@ function renderLogs() {
   `).join("");
 }
 
+window.retryJob = (jobId) => {
+  const job = state.jobs.find((j) => j.id === jobId);
+  if (!job) return;
+  ensureAudioContext();
+  state.queue.push({ niche: job.niche === "Auto" ? "" : job.niche, topicHint: job.topic, autoUpload: state.settings.autoPublish });
+  if (state.factoryState === "STOPPED") state.factoryState = "RUNNING";
+  addLog(`Re-queued job #${jobId} (${job.topic}).`, "INFO", "ceo_director");
+  renderHeaderState();
+  renderKPIs();
+  processQueueLoop();
+};
+
+window.deleteJob = async (jobId) => {
+  await idbDelete("jobs", jobId);
+  await idbDelete("videos", jobId);
+  state.jobs = state.jobs.filter((j) => j.id !== jobId);
+  renderJobs();
+  renderKPIs();
+  showToast(`Deleted Job #${jobId}.`);
+};
+
 function renderJobs() {
   const tbody = document.getElementById("jobs-tbody");
   tbody.innerHTML = state.jobs.map((j) => {
@@ -801,6 +858,12 @@ function renderJobs() {
       : `<span class="muted-note">${escapeHtml(j.uploadStatus || "pending")}</span>`;
     const previewBtn = ["READY_FOR_UPLOAD", "UPLOADED"].includes(j.status)
       ? `<button class="btn btn-control btn-sm" onclick="previewJob(${j.id})">Preview</button>`
+      : "";
+    const retryBtn = ["FAILED", "QC_REJECTED"].includes(j.status)
+      ? `<button class="btn btn-control btn-sm" onclick="retryJob(${j.id})">Retry</button>`
+      : "";
+    const delBtn = j.status !== "IN_PROGRESS"
+      ? `<button class="btn btn-quiet btn-sm" onclick="deleteJob(${j.id})">Delete</button>`
       : "";
     return `
       <tr>
@@ -816,7 +879,7 @@ function renderJobs() {
         <td>${j.durationSeconds ? `${j.durationSeconds}s` : "--"}</td>
         <td>${escapeHtml(qcText)}</td>
         <td>${ytCell}</td>
-        <td><div class="row-actions">${previewBtn}</div></td>
+        <td><div class="row-actions">${previewBtn}${retryBtn}${delBtn}</div></td>
       </tr>
     `;
   }).join("");
@@ -827,6 +890,7 @@ function populatePolicyInputs() {
   document.getElementById("set-limit").value = state.settings.dailyUploadLimit;
   document.getElementById("set-privacy").value = state.settings.privacyStatus;
   document.getElementById("set-voice").value = state.settings.voiceId;
+  document.getElementById("set-resolution").value = state.settings.resolution || "720x1280";
   document.getElementById("set-fps").value = String(state.settings.fps);
   document.getElementById("set-autopub").checked = Boolean(state.settings.autoPublish);
 }
@@ -869,6 +933,12 @@ window.addEventListener("DOMContentLoaded", async () => {
   state.reports = (await idbGetAll("reports")).sort((a, b) => b.reportDate.localeCompare(a.reportDate));
 
   populatePolicyInputs();
+  for (const fieldId of ["set-vpd", "set-limit", "set-privacy", "set-voice", "set-resolution", "set-fps"]) {
+    const el = document.getElementById(fieldId);
+    if (el) {
+      el.addEventListener("change", () => readSettingsFromForm(false));
+    }
+  }
   addLog("Curious Byte Web Production Studio ready.", "INFO", "ceo_director");
   window.refreshUI();
 });

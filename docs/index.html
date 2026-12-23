@@ -13,7 +13,15 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1" />
+  <link rel="stylesheet" href="./styles.css?v=2" />
+  <script type="importmap">
+  {
+    "imports": {
+      "onnxruntime-web": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/esm/ort.min.js",
+      "onnxruntime-web/wasm": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/esm/ort.wasm.min.js"
+    }
+  }
+  </script>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -165,10 +173,17 @@
             </select>
           </div>
           <div class="field-row">
+            <label for="set-resolution">Video resolution</label>
+            <select id="set-resolution">
+              <option value="720x1280" selected>720×1280 (Mobile Safe HD)</option>
+              <option value="1080x1920">1080×1920 (Full HD · PC)</option>
+            </select>
+          </div>
+          <div class="field-row">
             <label for="set-fps">Export frame rate</label>
             <select id="set-fps">
-              <option value="30" selected>30 fps (Standard Shorts)</option>
-              <option value="24">24 fps (Mobile fast)</option>
+              <option value="24" selected>24 fps (Mobile fast)</option>
+              <option value="30">30 fps (Standard Shorts)</option>
             </select>
           </div>
           <label class="checkbox-row">
@@ -314,6 +329,6 @@
   </div>
 
   <div id="toast-area" class="toast-area"></div>
-  <script type="module" src="./app.js?v=1"></script>
+  <script type="module" src="./app.js?v=2"></script>
 </body>
 </html>
