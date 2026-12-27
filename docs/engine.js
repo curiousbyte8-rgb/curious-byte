@@ -238,11 +238,33 @@ export async function researchTopic({ preferredNiche, topicHint, usedTopics = []
           if (sumData.type === "disambiguation") continue;
           const extract = (sumData.extract || "").trim();
           if (extract.length < 180) continue;
+          let fullExtract = extract;
+          try {
+            const fullUrl = new URL("https://en.wikipedia.org/w/api.php");
+            fullUrl.searchParams.set("action", "query");
+            fullUrl.searchParams.set("prop", "extracts");
+            fullUrl.searchParams.set("explaintext", "1");
+            fullUrl.searchParams.set("exchars", "6500");
+            fullUrl.searchParams.set("titles", title);
+            fullUrl.searchParams.set("format", "json");
+            fullUrl.searchParams.set("origin", "*");
+            const fResp = await fetch(fullUrl.toString());
+            if (fResp.ok) {
+              const fData = await fResp.json();
+              const pages = Object.values(fData?.query?.pages || {});
+              const longText = (pages[0]?.extract || "").trim();
+              if (longText.length > fullExtract.length) {
+                fullExtract = longText.slice(0, 6500);
+              }
+            }
+          } catch {
+            // Keep summary extract if full extract fails
+          }
           return {
             niche,
             title,
             sourceUrl: sumData?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${slug}`,
-            extract: extract.slice(0, 1400),
+            extract: fullExtract,
             fromNetwork: true,
           };
         }
@@ -321,86 +343,137 @@ function buildScenesFromNarration(topic, narration, visualQueries, targetScenes 
   });
 }
 
+function scoreFactSurprise(sentence) {
+  const s = sentence.toLowerCase();
+  let sc = 0;
+  if (/\b(survive|survived|survival|extreme|space|vacuum|boiling|freezing|radiation|pressure|oldest|largest|tallest|fastest|smallest|only|unlike|never|discovered|ancient|deepest|secret|million|billion|percent|degrees)\b/.test(s)) sc += 4;
+  if (/\b(fossil|cambrian|classified|phylum|taxonomy|named)\b/.test(s)) sc -= 1.5;
+  if (/\b(1\d{3}|20\d{2})\b/.test(s)) sc -= 1.5;
+  if (/\d/.test(s)) sc += 1.5;
+  if (sentence.length >= 35 && sentence.length <= 155) sc += 1.5;
+  return sc;
+}
+
+function isCompleteHookClause(cl) {
+  const words = cl.split(/\s+/).filter(Boolean);
+  if (words.length < 5 || words.length > 12) return false;
+  if (!/[.!?a-z0-9]$/i.test(cl)) return false;
+  // Reject fragment openers like "At around...", "In 1969...", "With only...", "Including..."
+  const first = words[0].toLowerCase().replace(/[^a-z]/g, "");
+  const fragmentOpeners = new Set([
+    "at", "in", "on", "by", "with", "without", "from", "for", "of", "to",
+    "around", "about", "which", "that", "where", "when", "while", "although",
+    "because", "since", "unless", "until", "and", "but", "or", "nor", "so",
+    "including", "especially", "nearly", "roughly",
+  ]);
+  if (fragmentOpeners.has(first)) return false;
+  // Require a verb/copula so it reads as a complete statement, not a noun phrase
+  return /\b(is|are|was|were|has|have|had|can|could|will|would|did|does|do|survived|survives|weighed|weighs|ran|runs|used|uses|built|made|contained|contains|orbited|lasted|exceeded|powered|controlled|guided|range|ranges|hold|holds|break|breaks|changed|changes)\b/i.test(cl);
+}
+
+function buildStrongHook(topic, sents) {
+  const ranked = [...sents].sort((a, b) => scoreFactSurprise(b) - scoreFactSurprise(a));
+  for (const cand of ranked.slice(0, 8)) {
+    let cleaned = cand
+      .replace(/\(.*?\)/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/\s+([,.;:!?])/g, "$1")
+      .trim();
+    // Replace vague leading pronoun so the 0-3s hook is immediately clear & grammatical
+    const pluralTopic = /s$/i.test(topic) || /\s/.test(topic) ? topic : `${topic}s`;
+    cleaned = cleaned.replace(/^They\b/i, pluralTopic).replace(/^(It|These|This)\b/i, topic);
+    const clauses = [cleaned, cleaned.split(/[;:]/)[0].trim(), cleaned.split(",")[0].trim()];
+    for (const cl of clauses) {
+      if (isCompleteHookClause(cl)) {
+        const out = cl.replace(/[,;:]$/, "");
+        return {
+          hook: /[.!?]$/.test(out) ? out : `${out}.`,
+          sourceSentence: cand,
+        };
+      }
+    }
+  }
+  const openers = [
+    `${topic} breaks rules scientists thought were impossible.`,
+    `One hidden ability inside ${topic} changes everything.`,
+    `What scientists discovered about ${topic} defies common sense.`,
+    `Here is why ${topic} survives where almost nothing else can.`,
+  ];
+  return { hook: openers[hashString(topic) % openers.length], sourceSentence: "" };
+}
+
 function buildGroundedScript(strategy) {
   const topic = strategy.topic;
-  const sents = splitSentences(strategy.sourceSummary);
-  while (sents.length < 4) {
-    sents.push(`Researchers uncovered surprising details about ${topic}.`);
-  }
   const seed = hashString(topic);
-  const hooks = HOOK_TEMPLATES[strategy.hookStyle] || HOOK_TEMPLATES.mystery;
-  const hook = hooks[seed % hooks.length].replace(/\{topic\}/g, topic);
-  const intro = sents[0];
-  const story = sents.slice(1, 3).join(" ");
-  const bridge = REVELATION_BRIDGES[(seed >>> 3) % REVELATION_BRIDGES.length] || REVELATION_BRIDGES[0];
-  const revCore = sents[3] || sents[sents.length - 1];
-  let revelation = `${bridge} ${revCore}`;
-  const ending = (ENDING_TEMPLATES[(seed >>> 5) % ENDING_TEMPLATES.length] || ENDING_TEMPLATES[0]).replace(/\{topic\}/g, topic);
+  const rawSents = splitSentences(strategy.sourceSummary)
+    .map((s) => s.replace(/\([^)]*\)/g, "").replace(/\s+/g, " ").replace(/\s+([,.;:!?])/g, "$1").trim())
+    .filter((s) => s.length >= 24 && s.length <= 260);
+  const sents = rawSents.length ? rawSents : splitSentences(strategy.sourceSummary);
 
-  let narration = [hook, intro, story, revelation, ending].join(" ");
+  // 1. Hook fakta mengejutkan di detik-detik pertama (ambil dari kalimat sumber asli)
+  const { hook, sourceSentence } = buildStrongHook(topic, sents);
+  const usedSet = new Set([hook.toLowerCase()]);
+  if (sourceSentence) usedSet.add(sourceSentence.toLowerCase());
+
+  // 2. Konteks singkat yang bikin penasaran
+  const baseContext = sents.find((s) => !usedSet.has(s.toLowerCase())) || sents[0];
+  usedSet.add(baseContext.toLowerCase());
+  const curiosityTeasers = [
+    "At first glance it sounds ordinary, yet there is a surprising twist.",
+    "Most people never realize what is actually happening beneath the surface.",
+    "On paper it seems simple, until you look closer at the science.",
+  ];
+  const curiosityLine = curiosityTeasers[seed % curiosityTeasers.length];
+
+  // 3. Jembatan ke cerita utamanya + fakta inti
+  const storyBridges = [
+    "Here is the real story behind how it works.",
+    "To understand why, scientists had to look much closer.",
+    "That mystery leads straight to what researchers uncovered next.",
+  ];
+  const bridge = storyBridges[(seed >>> 2) % storyBridges.length];
+
+  const remainingFacts = [...sents]
+    .filter((s) => !usedSet.has(s.toLowerCase()))
+    .sort((a, b) => scoreFactSurprise(b) - scoreFactSurprise(a));
+
+  const mainFact1 = remainingFacts[0] || sents[1];
+  const mainFact2 = remainingFacts[1] || sents[2];
+
+  // 4. Akhiran pertanyaan untuk kolom komentar
+  const commentPrompts = [
+    `What surprised you most about ${topic}? Let us know in the comments.`,
+    `Did you already know this about ${topic}? Share your thoughts in the comments.`,
+    `Which part of ${topic}'s story amazed you most? Drop a comment below.`,
+  ];
+  const ending = commentPrompts[(seed >>> 4) % commentPrompts.length];
+
+  let parts = [hook, baseContext, curiosityLine, bridge, mainFact1, mainFact2, ending];
+  let narration = parts.join(" ").replace(/\s+/g, " ").trim();
   let words = narration.split(/\s+/);
-  if (words.length < 80 && sents[4]) {
-    revelation = `${revelation} ${sents[4]}`;
-    narration = [hook, intro, story, revelation, ending].join(" ");
+  if (words.length > 118) {
+    parts = [hook, baseContext, curiosityLine, bridge, mainFact1, ending];
+    narration = parts.join(" ").replace(/\s+/g, " ").trim();
     words = narration.split(/\s+/);
-  } else if (words.length > 132) {
-    const body = [hook, intro, story, revelation].join(" ").split(/\s+/).slice(0, 112).join(" ");
-    const fixedBody = /[.!?]$/.test(body) ? body : `${body}.`;
-    narration = `${fixedBody} ${ending}`;
+  }
+  if (words.length > 118) {
+    const shortContext = baseContext.split(",")[0].trim();
+    const ctxFixed = /[.!?]$/.test(shortContext) ? shortContext : `${shortContext}.`;
+    parts = [hook, ctxFixed, curiosityLine, bridge, mainFact1, ending];
+    narration = parts.join(" ").replace(/\s+/g, " ").trim();
   }
 
   return {
     hook,
     narration,
     ending,
-    method: "grounded_5part",
+    method: "grounded_retention_local",
     scenes: buildScenesFromNarration(topic, narration, strategy.visualQueries, 8),
   };
 }
 
-export async function generateScript(strategy, geminiApiKey = "") {
-  const fallback = buildGroundedScript(strategy);
-  const cleanKey = (geminiApiKey || "").trim();
-  if (!cleanKey) return fallback;
-
-  try {
-    const prompt =
-      `Write a natural 90-120 word spoken English YouTube Shorts script.\n` +
-      `Topic: ${strategy.topic}\nHook angle: ${strategy.hookStyle}\n` +
-      `Verified facts ONLY (do not invent stats):\n${strategy.sourceSummary.slice(0, 900)}\n\n` +
-      `Structure: Hook (0-3s), Intro, Storytelling, Revelation, Comment-sparking Ending question.\n` +
-      `Return valid JSON with keys: hook, narration, ending.`;
-
-    const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(cleanKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: "application/json", temperature: 0.5 },
-        }),
-      }
-    );
-    if (!resp.ok) return fallback;
-    const data = await resp.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-    const parsed = JSON.parse(raw);
-    const narration = String(parsed.narration || "").trim();
-    const wc = narration.split(/\s+/).length;
-    if (wc >= 75 && wc <= 145) {
-      return {
-        hook: String(parsed.hook || fallback.hook).trim(),
-        narration,
-        ending: String(parsed.ending || fallback.ending).trim(),
-        method: "gemini_2.0_flash",
-        scenes: buildScenesFromNarration(strategy.topic, narration, strategy.visualQueries, 8),
-      };
-    }
-  } catch {
-    // Graceful fallback to grounded 5-part builder
-  }
-  return fallback;
+export async function generateScript(strategy) {
+  return buildGroundedScript(strategy);
 }
 
 export function checkFacts(strategy, script) {
@@ -417,24 +490,44 @@ export function checkFacts(strategy, script) {
   };
 }
 
-function scoreImageRelevance(candidate, caption, vquery, topic) {
-  const metaBlob = `${candidate.objectName} ${candidate.imageDescription} ${candidate.categories}`.toLowerCase();
+const PEOPLE_BLOCK_TERMS = [
+  "person", "people", "crowd", "crowds", "child", "children", "kid", "kids",
+  "boy", "girl", "man", "woman", "swimmer", "swimming", "selfie", "student",
+  "students", "tourist", "audience", "group photo", "family", "athlete",
+  "player", "actor", "singer", "politician", "wedding", "festival", "protest",
+];
+
+function scoreImageRelevance(candidate, caption = "", vquery = "", topic = "") {
+  const safeCaption = String(caption || "");
+  const safeQuery = String(vquery || "");
+  const safeTopic = String(topic || "");
+  const metaBlob = `${candidate.objectName || ""} ${candidate.imageDescription || ""} ${candidate.categories || ""}`.toLowerCase();
+
+  if (candidate.verifiedPortrait) {
+    const capLower = safeCaption.toLowerCase();
+    const nameParts = String(candidate.personName || "").toLowerCase().split(/\s+/).filter((p) => p.length >= 4);
+    return nameParts.some((p) => capLower.includes(p)) ? 12.0 : -100;
+  }
+  if (PEOPLE_BLOCK_TERMS.some((term) => metaBlob.includes(term))) {
+    return -100;
+  }
+
   const metaTokens = tokenizeKeywords(metaBlob);
-  const capTokens = tokenizeKeywords(caption);
-  const qTokens = tokenizeKeywords(vquery);
-  const topTokens = tokenizeKeywords(topic);
+  const capTokens = tokenizeKeywords(safeCaption);
+  const qTokens = tokenizeKeywords(safeQuery);
+  const topTokens = tokenizeKeywords(safeTopic);
 
   let score = 0;
   for (const t of capTokens) if (metaTokens.has(t)) score += 3.5;
   for (const t of qTokens) if (metaTokens.has(t)) score += 2.2;
   for (const t of topTokens) if (metaTokens.has(t)) score += 1.2;
 
-  if (vquery.length >= 4 && metaBlob.includes(vquery.toLowerCase())) score += 3.0;
-  if (topic.length >= 4 && metaBlob.includes(topic.toLowerCase())) score += 1.5;
+  if (safeQuery.length >= 4 && metaBlob.includes(safeQuery.toLowerCase())) score += 3.0;
+  if (safeTopic.length >= 4 && metaBlob.includes(safeTopic.toLowerCase())) score += 1.5;
   if (candidate.width >= 800 && candidate.height >= 600) score += 1.0;
   if (candidate.imageDescription) score += 0.5;
 
-  const narrationLower = `${caption} ${vquery}`.toLowerCase();
+  const narrationLower = `${safeCaption} ${safeQuery}`.toLowerCase();
   for (const term of OFFTIPIC_PENALTY_TERMS) {
     if (metaBlob.includes(term) && !narrationLower.includes(term)) score -= 5.0;
   }
@@ -480,53 +573,114 @@ async function fetchWikipediaCandidates(topic, limit = 10) {
   return list;
 }
 
-async function fetchWikimediaCandidates(query, limit = 6) {
+async function fetchTopicCommonsCategoryCandidates(topic, limit = 16) {
   const list = [];
-  try {
-    const url = new URL("https://commons.wikimedia.org/w/api.php");
-    url.searchParams.set("action", "query");
-    url.searchParams.set("format", "json");
-    url.searchParams.set("origin", "*");
-    url.searchParams.set("generator", "search");
-    url.searchParams.set("gsrsearch", `${query} filetype:bitmap`);
-    url.searchParams.set("gsrnamespace", "6");
-    url.searchParams.set("gsrlimit", String(limit));
-    url.searchParams.set("prop", "imageinfo");
-    url.searchParams.set("iiprop", "url|extmetadata|mime|size");
-    url.searchParams.set("iiurlwidth", "1080");
+  const catNames = [`Category:${topic.trim()}`, `Category:${topic.trim()}s`];
+  for (const catTitle of catNames) {
+    try {
+      const url = new URL("https://commons.wikimedia.org/w/api.php");
+      url.searchParams.set("action", "query");
+      url.searchParams.set("format", "json");
+      url.searchParams.set("origin", "*");
+      url.searchParams.set("generator", "categorymembers");
+      url.searchParams.set("gcmtitle", catTitle);
+      url.searchParams.set("gcmtype", "file");
+      url.searchParams.set("gcmlimit", String(limit));
+      url.searchParams.set("prop", "imageinfo");
+      url.searchParams.set("iiprop", "url|extmetadata|mime|size");
+      url.searchParams.set("iiurlwidth", "1080");
 
-    const resp = await fetch(url.toString());
-    if (!resp.ok) return list;
-    const data = await resp.json();
-    const pages = Object.values(data?.query?.pages || {});
-    for (const page of pages) {
-      const info = page?.imageinfo?.[0];
-      if (!info) continue;
-      const mime = (info.mime || "").toLowerCase();
-      if (!["image/jpeg", "image/png", "image/webp"].includes(mime)) continue;
-      const w = Number(info.thumbwidth || info.width || 0);
-      const h = Number(info.thumbheight || info.height || 0);
-      if (w && h && (w < 420 || h < 320)) continue;
-      const meta = info.extmetadata || {};
-      const lic = (meta?.LicenseShortName?.value || "").toLowerCase();
-      if (!SAFE_LICENSES.some((s) => lic.includes(s))) continue;
-      if (lic.includes("nc") || lic.includes("nd")) continue;
-      const imgUrl = info.thumburl || info.url;
-      if (!imgUrl || JUNK_IMAGE_KEYWORDS.some((j) => imgUrl.toLowerCase().includes(j))) continue;
+      const resp = await fetch(url.toString());
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const pages = Object.values(data?.query?.pages || {});
+      for (const page of pages) {
+        const info = page?.imageinfo?.[0];
+        if (!info) continue;
+        const mime = (info.mime || "").toLowerCase();
+        if (!["image/jpeg", "image/png", "image/webp"].includes(mime)) continue;
+        const w = Number(info.thumbwidth || info.width || 0);
+        const h = Number(info.thumbheight || info.height || 0);
+        if (w && h && (w < 420 || h < 320)) continue;
+        const meta = info.extmetadata || {};
+        const lic = (meta?.LicenseShortName?.value || "").toLowerCase();
+        if (!SAFE_LICENSES.some((s) => lic.includes(s))) continue;
+        if (lic.includes("nc") || lic.includes("nd")) continue;
+        const imgUrl = info.thumburl || info.url;
+        if (!imgUrl || JUNK_IMAGE_KEYWORDS.some((j) => imgUrl.toLowerCase().includes(j))) continue;
 
+        list.push({
+          imgUrl,
+          licenseInfo: lic.toUpperCase(),
+          attribution: cleanHtmlText(meta?.Artist?.value || "Wikimedia Commons").slice(0, 60),
+          objectName: cleanHtmlText(meta?.ObjectName?.value || page.title || "").slice(0, 140),
+          imageDescription: cleanHtmlText(meta?.ImageDescription?.value || "").slice(0, 300),
+          categories: cleanHtmlText(meta?.Categories?.value || "").slice(0, 220),
+          width: w,
+          height: h,
+        });
+      }
+      if (list.length >= limit) break;
+    } catch {
+      // Ignore
+    }
+  }
+  return list;
+}
+
+async function fetchVerifiedPersonPortraits(scenes, topic) {
+  const list = [];
+  const topicLower = String(topic || "").toLowerCase();
+  const names = new Set();
+  for (const sc of scenes) {
+    const cap = String(sc.caption || "");
+    const matches = cap.match(/\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,2}\b/g) || [];
+    for (const m of matches) {
+      if (topicLower.includes(m.toLowerCase())) continue;
+      names.add(m);
+      if (names.size >= 3) break;
+    }
+    if (names.size >= 3) break;
+  }
+
+  for (const personQuery of names) {
+    try {
+      const sUrl = new URL("https://en.wikipedia.org/w/api.php");
+      sUrl.searchParams.set("action", "query");
+      sUrl.searchParams.set("list", "search");
+      sUrl.searchParams.set("srsearch", personQuery);
+      sUrl.searchParams.set("srlimit", "2");
+      sUrl.searchParams.set("format", "json");
+      sUrl.searchParams.set("origin", "*");
+      const sResp = await fetch(sUrl.toString());
+      if (!sResp.ok) continue;
+      const sData = await sResp.json();
+      const hitTitle = sData?.query?.search?.[0]?.title;
+      if (!hitTitle) continue;
+      const slug = encodeURIComponent(hitTitle.replace(/ /g, "_"));
+      const sumResp = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`);
+      if (!sumResp.ok) continue;
+      const sum = await sumResp.json();
+      const ext = (sum.extract || "").toLowerCase();
+      const isPerson = /(\(\d{4}\s*[–-]\s*\d{4}\)|\bwas a\b|\bis a\b)/.test(ext) &&
+        /\b(born|died|naturalist|biologist|zoologist|physicist|chemist|scientist|researcher|astronomer|mathematician|physician|inventor)\b/.test(ext);
+      const imgUrl = sum?.thumbnail?.source || sum?.originalimage?.source;
+      if (!isPerson || !imgUrl || JUNK_IMAGE_KEYWORDS.some((j) => imgUrl.toLowerCase().includes(j))) continue;
       list.push({
         imgUrl,
-        licenseInfo: lic.toUpperCase(),
-        attribution: cleanHtmlText(meta?.Artist?.value || "Wikimedia Commons").slice(0, 60),
-        objectName: cleanHtmlText(meta?.ObjectName?.value || page.title || "").slice(0, 140),
-        imageDescription: cleanHtmlText(meta?.ImageDescription?.value || "").slice(0, 300),
-        categories: cleanHtmlText(meta?.Categories?.value || "").slice(0, 200),
-        width: w,
-        height: h,
+        licenseInfo: "WIKIPEDIA-FREE-MEDIA",
+        attribution: `Wikipedia (${hitTitle})`,
+        objectName: hitTitle,
+        imageDescription: `Verified portrait of ${hitTitle}`,
+        categories: hitTitle,
+        width: Number(sum?.thumbnail?.width || 600),
+        height: Number(sum?.thumbnail?.height || 600),
+        verifiedPortrait: true,
+        personName: `${personQuery} ${hitTitle}`,
       });
+    } catch {
+      // Ignore
     }
-  } catch {
-    // Ignore
   }
   return list;
 }
@@ -562,20 +716,11 @@ async function loadImageBitmapFromUrl(url, targetWidth = 960) {
 }
 
 export async function buildSceneVisuals(niche, topic, scenes, targetWidth = 720) {
-  const seenQ = new Set();
-  const uniqueQ = [];
-  for (const sc of scenes) {
-    const q = (sc.visualQuery || topic).trim();
-    if (q && !seenQ.has(q.toLowerCase())) {
-      seenQ.add(q.toLowerCase());
-      uniqueQ.push(q);
-    }
-  }
-
-  const tasks = [fetchWikipediaCandidates(topic, 10)];
-  for (const q of uniqueQ.slice(0, 6)) {
-    tasks.push(fetchWikimediaCandidates(q, 6));
-  }
+  const tasks = [
+    fetchWikipediaCandidates(topic, 20),
+    fetchTopicCommonsCategoryCandidates(topic, 20),
+    fetchVerifiedPersonPortraits(scenes, topic),
+  ];
   const results = await Promise.allSettled(tasks);
   const pool = new Map();
   for (const res of results) {
@@ -586,20 +731,9 @@ export async function buildSceneVisuals(niche, topic, scenes, targetWidth = 720)
     }
   }
 
-  if (pool.size < scenes.length + 2) {
-    const fbQueries = NICHE_FALLBACK_QUERIES[niche] || ["science discovery"];
-    const fbRes = await Promise.allSettled(fbQueries.map((fq) => fetchWikimediaCandidates(fq, 5)));
-    for (const res of fbRes) {
-      if (res.status === "fulfilled") {
-        for (const cand of res.value) {
-          if (!pool.has(cand.imgUrl)) pool.set(cand.imgUrl, cand);
-        }
-      }
-    }
-  }
-
   const allCandidates = [...pool.values()];
   const usedUrls = new Set();
+  const verifiedPhotos = [];
   const assets = [];
 
   for (let i = 0; i < scenes.length; i++) {
@@ -607,14 +741,15 @@ export async function buildSceneVisuals(niche, topic, scenes, targetWidth = 720)
     const scored = allCandidates
       .filter((c) => !usedUrls.has(c.imgUrl))
       .map((c) => ({ score: scoreImageRelevance(c, sc.caption, sc.visualQuery, topic), cand: c }))
-      .filter((item) => item.score >= 0)
+      .filter((item) => item.score >= 1.5)
       .sort((a, b) => b.score - a.score);
 
     let bitmap = null;
-    let lic = "CC0-PROCEDURAL";
-    let attr = "Curious Byte Studio";
+    let lic = "";
+    let attr = "";
     let relScore = 0;
     let desc = "";
+    let reused = false;
 
     for (const item of scored.slice(0, 3)) {
       const bmp = await loadImageBitmapFromUrl(item.cand.imgUrl, targetWidth);
@@ -625,8 +760,25 @@ export async function buildSceneVisuals(niche, topic, scenes, targetWidth = 720)
         attr = item.cand.attribution;
         relScore = item.score;
         desc = item.cand.imageDescription || item.cand.objectName;
+        verifiedPhotos.push({
+          bitmap: bmp,
+          licenseInfo: lic,
+          sourceAttribution: attr,
+          relevanceScore: relScore,
+          matchedDescription: desc,
+        });
         break;
       }
+    }
+
+    if (!bitmap && verifiedPhotos.length > 0) {
+      const prev = verifiedPhotos[i % verifiedPhotos.length];
+      bitmap = prev.bitmap;
+      lic = prev.licenseInfo;
+      attr = prev.sourceAttribution;
+      relScore = prev.relevanceScore;
+      desc = prev.matchedDescription;
+      reused = true;
     }
 
     assets.push({
@@ -634,8 +786,10 @@ export async function buildSceneVisuals(niche, topic, scenes, targetWidth = 720)
       headline: sc.headline,
       caption: sc.caption,
       bitmap,
-      licenseInfo: lic,
-      sourceAttribution: attr,
+      reused,
+      panMode: i % 4,
+      licenseInfo: lic || "NONE",
+      sourceAttribution: attr || "None",
       relevanceScore: relScore,
       matchedDescription: desc.slice(0, 160),
     });
@@ -727,6 +881,41 @@ function groupSubtitles(wordTimings, maxWords = 3) {
   return cues;
 }
 
+function smoothAndNormalizeSpeechBuffer(buffer, targetRms = 0.115) {
+  if (!buffer) return buffer;
+  let sumSq = 0;
+  let totalSamples = 0;
+  let peak = 0;
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < data.length; i++) {
+      const av = Math.abs(data[i]);
+      if (av > peak) peak = av;
+      if (av > 0.01) {
+        sumSq += data[i] * data[i];
+        totalSamples++;
+      }
+    }
+  }
+  const rms = totalSamples ? Math.sqrt(sumSq / totalSamples) : 0.115;
+  const gain = peak > 0.001 ? Math.min(targetRms / Math.max(0.01, rms), 0.84 / peak) : 1.0;
+  const fadeSamples = Math.min(Math.floor(buffer.sampleRate * 0.015), Math.floor(buffer.length / 4));
+
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < data.length; i++) {
+      let sample = Math.max(-0.88, Math.min(0.88, data[i] * gain));
+      if (i < fadeSamples) {
+        sample *= i / Math.max(1, fadeSamples);
+      } else if (i >= data.length - fadeSamples) {
+        sample *= (data.length - 1 - i) / Math.max(1, fadeSamples);
+      }
+      data[i] = sample;
+    }
+  }
+  return buffer;
+}
+
 export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBeatProgress, onWarning) {
   let session = null;
   try {
@@ -755,7 +944,7 @@ export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBea
       try {
         const wavBlob = await session.predict(text);
         const arrBuf = await wavBlob.arrayBuffer();
-        decoded = await audioCtx.decodeAudioData(arrBuf);
+        decoded = smoothAndNormalizeSpeechBuffer(await audioCtx.decodeAudioData(arrBuf));
         neuralActive = true;
       } catch (predErr) {
         decoded = null;
@@ -816,7 +1005,7 @@ function drawRoundedBadge(ctx, x, y, r, stepNum, scale = 1) {
   ctx.restore();
 }
 
-function drawSceneFrame(ctx, W, H, asset, niche, topic, sceneIndex, localTime, segDuration, activeCue, elapsed) {
+function drawSceneFrame(ctx, W, H, asset, niche, topic, sceneIndex, localTime, segDuration, activeCue, elapsed, hookText = "") {
   const s = W / 1080;
   const palette = NICHE_PALETTES[niche] || NICHE_PALETTES["Amazing Knowledge"];
   const [topRgb, botRgb, accent] = palette;
@@ -826,7 +1015,7 @@ function drawSceneFrame(ctx, W, H, asset, niche, topic, sceneIndex, localTime, s
 
   if (asset.bitmap) {
     const bmp = asset.bitmap;
-    const zoomScale = 1.07;
+    const zoomScale = 1.12;
     const srcRatio = bmp.width / Math.max(1, bmp.height);
     const dstRatio = (W * zoomScale) / (H * zoomScale);
     let drawW, drawH;
@@ -838,8 +1027,9 @@ function drawSceneFrame(ctx, W, H, asset, niche, topic, sceneIndex, localTime, s
       drawH = drawW / Math.max(0.1, srcRatio);
     }
     const progress = Math.min(1, Math.max(0, localTime / Math.max(0.5, segDuration)));
-    const panX = sceneIndex % 2 === 0 ? -progress * (drawW - W) : -(1 - progress) * (drawW - W);
-    const panY = sceneIndex % 2 === 0 ? -progress * (drawH - H) : -(1 - progress) * (drawH - H);
+    const mode = Number(asset.panMode ?? (sceneIndex % 4));
+    const panX = mode % 2 === 0 ? -progress * (drawW - W) : -(1 - progress) * (drawW - W);
+    const panY = mode < 2 ? -progress * (drawH - H) : -(1 - progress) * (drawH - H);
     ctx.drawImage(bmp, panX, panY, drawW, drawH);
   } else {
     const grad = ctx.createLinearGradient(0, 0, 0, H);
@@ -847,30 +1037,18 @@ function drawSceneFrame(ctx, W, H, asset, niche, topic, sceneIndex, localTime, s
     grad.addColorStop(1, `rgb(${botRgb[0]},${botRgb[1]},${botRgb[2]})`);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, W, H);
-
-    ctx.save();
-    ctx.strokeStyle = `rgba(${accent[0]},${accent[1]},${accent[2]},0.45)`;
-    ctx.lineWidth = Math.max(3, Math.round(6 * s));
-    const cx = W / 2;
-    const cy = H / 2 - 80 * s;
-    for (let r = 0; r < 4; r++) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, (140 + r * 95 + (localTime * 12) % 30) * s, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.restore();
   }
 
-  if (localTime < 0.16) {
-    ctx.fillStyle = `rgba(0, 0, 0, ${1 - localTime / 0.16})`;
+  if (localTime < 0.14) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${0.75 * (1 - localTime / 0.14)})`;
     ctx.fillRect(0, 0, W, H);
   }
 
-  const topVig = ctx.createLinearGradient(0, 0, 0, 400 * s);
-  topVig.addColorStop(0, "rgba(6, 10, 18, 0.72)");
+  const topVig = ctx.createLinearGradient(0, 0, 0, 420 * s);
+  topVig.addColorStop(0, "rgba(6, 10, 18, 0.55)");
   topVig.addColorStop(1, "rgba(6, 10, 18, 0)");
   ctx.fillStyle = topVig;
-  ctx.fillRect(0, 0, W, 400 * s);
+  ctx.fillRect(0, 0, W, 420 * s);
 
   const botVig = ctx.createLinearGradient(0, H - 760 * s, 0, H);
   botVig.addColorStop(0, "rgba(6, 10, 18, 0)");
@@ -878,41 +1056,51 @@ function drawSceneFrame(ctx, W, H, asset, niche, topic, sceneIndex, localTime, s
   ctx.fillStyle = botVig;
   ctx.fillRect(0, H - 760 * s, W, 760 * s);
 
-  // Step number badge top-left
-  drawRoundedBadge(ctx, 145 * s, 190 * s, 72 * s, String(sceneIndex + 1), s);
-
-  // Niche label top-right
-  ctx.save();
-  ctx.font = `700 ${Math.round(38 * s)}px "Poppins", sans-serif`;
-  ctx.textAlign = "right";
-  ctx.textBaseline = "middle";
-  ctx.lineWidth = Math.max(4, Math.round(8 * s));
-  ctx.strokeStyle = "rgba(8, 12, 20, 0.9)";
-  ctx.strokeText(niche.toUpperCase(), W - 72 * s, 190 * s);
-  ctx.fillStyle = "#f8fafc";
-  ctx.fillText(niche.toUpperCase(), W - 72 * s, 190 * s);
-  ctx.restore();
-
-  // Centered focal 2-3 word headline (auto-fit so it never clips)
-  const focal = String(asset.headline || topic).split(/\s+/).slice(0, 4).join(" ").toUpperCase();
-  ctx.save();
-  let headFont = Math.round(62 * s);
-  ctx.font = `700 ${headFont}px "Poppins", sans-serif`;
-  while (ctx.measureText(focal).width > W * 0.86 && headFont > Math.round(32 * s)) {
-    headFont -= 4;
-    ctx.font = `700 ${headFont}px "Poppins", sans-serif`;
+  // Hook text on moving first frames (0 - 3.0s) as sole text
+  if (elapsed <= 3.0 && hookText) {
+    ctx.save();
+    const maxHookW = W * 0.84;
+    let hookSize = Math.round(68 * s);
+    const words = String(hookText).trim().toUpperCase().split(/\s+/);
+    const buildHookLines = (sz) => {
+      ctx.font = `800 ${sz}px "Poppins", sans-serif`;
+      const out = [];
+      let cur = "";
+      for (const w of words) {
+        const test = cur ? `${cur} ${w}` : w;
+        if (cur && ctx.measureText(test).width > maxHookW) {
+          out.push(cur);
+          cur = w;
+        } else {
+          cur = test;
+        }
+      }
+      if (cur) out.push(cur);
+      return out;
+    };
+    let hookLines = buildHookLines(hookSize);
+    while (hookLines.length > 3 && hookSize > Math.round(44 * s)) {
+      hookSize -= 4;
+      hookLines = buildHookLines(hookSize);
+    }
+    ctx.font = `800 ${hookSize}px "Poppins", sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = Math.max(6, Math.round(14 * s));
+    ctx.strokeStyle = "#000000";
+    const lh = hookSize * 1.18;
+    const baseY = 470 * s - ((hookLines.length - 1) * lh) / 2;
+    hookLines.forEach((line, li) => {
+      const y = baseY + li * lh;
+      ctx.strokeText(line, W / 2, y);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(line, W / 2, y);
+    });
+    ctx.restore();
   }
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.lineWidth = Math.max(6, Math.round(14 * s));
-  ctx.strokeStyle = "#000000";
-  ctx.strokeText(focal, W / 2, 1010 * s);
-  ctx.fillStyle = "#ffffff";
-  ctx.fillText(focal, W / 2, 1010 * s);
-  ctx.restore();
 
-  // Karaoke Subtitle Highlight (#D5FF40 spoken word over #FFFFFF), auto-fit/wrapped to stay inside frame
-  if (activeCue && activeCue.words.length) {
+  // Karaoke Subtitle Highlight (#D5FF40 spoken word over #FFFFFF), only after 3.0s hook
+  if (elapsed > 3.0 && activeCue && activeCue.words.length) {
     ctx.save();
     let subSize = Math.round(74 * s);
     let gap = Math.round(20 * s);
@@ -971,52 +1159,46 @@ function drawSceneFrame(ctx, W, H, asset, niche, topic, sceneIndex, localTime, s
   }
 }
 
-function scheduleProceduralBgm(audioCtx, dest, duration, mood, sceneDurations) {
+function scheduleProceduralBgm(audioCtx, dest, duration, mood) {
+  // Warm mid-range ambient pad only (no sub-bass <180Hz thump, no scene-cut chimes)
   const chords = {
-    awe: [98.0, 146.83, 196.0],
-    surprise: [130.81, 196.0, 261.63],
-    curiosity: [110.0, 164.81, 220.0],
-  }[mood] || [110.0, 164.81, 220.0];
+    awe: [220.0, 277.18, 329.63],
+    surprise: [261.63, 329.63, 392.0],
+    curiosity: [246.94, 293.66, 369.99],
+  }[mood] || [220.0, 277.18, 329.63];
+
+  const hp = audioCtx.createBiquadFilter();
+  hp.type = "highpass";
+  hp.frequency.value = 180;
+
+  const lp = audioCtx.createBiquadFilter();
+  lp.type = "lowpass";
+  lp.frequency.value = 1100;
 
   const bgmGain = audioCtx.createGain();
-  bgmGain.gain.setValueAtTime(0.06, audioCtx.currentTime);
-  bgmGain.gain.linearRampToValueAtTime(0.08, audioCtx.currentTime + 1.5);
-  bgmGain.gain.setValueAtTime(0.08, audioCtx.currentTime + Math.max(1.5, duration - 1.5));
-  bgmGain.gain.linearRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+  bgmGain.gain.setValueAtTime(0.0001, audioCtx.currentTime);
+  bgmGain.gain.linearRampToValueAtTime(0.014, audioCtx.currentTime + 1.8);
+  bgmGain.gain.setValueAtTime(0.014, audioCtx.currentTime + Math.max(1.8, duration - 1.8));
+  bgmGain.gain.linearRampToValueAtTime(0.0001, audioCtx.currentTime + duration);
+
+  hp.connect(lp);
+  lp.connect(bgmGain);
   bgmGain.connect(dest);
 
-  const oscs = [];
   for (const freq of chords) {
     const osc = audioCtx.createOscillator();
     osc.type = "sine";
     osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
-    osc.connect(bgmGain);
+    osc.connect(hp);
     osc.start(audioCtx.currentTime);
     osc.stop(audioCtx.currentTime + duration + 0.1);
-    oscs.push(osc);
-  }
-
-  // Scene cut transition chimes
-  let cutTime = 0;
-  for (let i = 0; i < sceneDurations.length - 1; i++) {
-    cutTime += sceneDurations[i];
-    const osc = audioCtx.createOscillator();
-    const g = audioCtx.createGain();
-    osc.type = "triangle";
-    osc.frequency.setValueAtTime(523.25, audioCtx.currentTime + cutTime);
-    g.gain.setValueAtTime(0.0001, audioCtx.currentTime + cutTime);
-    g.gain.exponentialRampToValueAtTime(0.045, audioCtx.currentTime + cutTime + 0.03);
-    g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + cutTime + 0.25);
-    osc.connect(g);
-    g.connect(dest);
-    osc.start(audioCtx.currentTime + cutTime);
-    osc.stop(audioCtx.currentTime + cutTime + 0.28);
   }
 }
 
 export async function renderVerticalShort({
   niche,
   topic,
+  hookText = "",
   mood,
   assets,
   voiceData,
@@ -1037,8 +1219,36 @@ export async function renderVerticalShort({
   }
 
   const dest = audioCtx.createMediaStreamDestination();
+
+  // Smooth vocal chain: strip low rumble (<85Hz), warm mid-low (+2dB @ 220Hz), tame harsh highs (>6.8kHz), gentle compressor
+  const voiceHp = audioCtx.createBiquadFilter();
+  voiceHp.type = "highpass";
+  voiceHp.frequency.value = 85;
+
+  const voiceWarmth = audioCtx.createBiquadFilter();
+  voiceWarmth.type = "peaking";
+  voiceWarmth.frequency.value = 220;
+  voiceWarmth.Q.value = 0.8;
+  voiceWarmth.gain.value = 2.0;
+
+  const voiceLp = audioCtx.createBiquadFilter();
+  voiceLp.type = "lowpass";
+  voiceLp.frequency.value = 6800;
+
+  const voiceComp = audioCtx.createDynamicsCompressor();
+  voiceComp.threshold.value = -18;
+  voiceComp.knee.value = 12;
+  voiceComp.ratio.value = 3.5;
+  voiceComp.attack.value = 0.008;
+  voiceComp.release.value = 0.18;
+
   const voiceGain = audioCtx.createGain();
-  voiceGain.gain.value = 1.25;
+  voiceGain.gain.value = 0.88;
+
+  voiceHp.connect(voiceWarmth);
+  voiceWarmth.connect(voiceLp);
+  voiceLp.connect(voiceComp);
+  voiceComp.connect(voiceGain);
   voiceGain.connect(dest);
 
   const startCtxTime = audioCtx.currentTime + 0.12;
@@ -1046,11 +1256,11 @@ export async function renderVerticalShort({
     if (beat.buffer) {
       const src = audioCtx.createBufferSource();
       src.buffer = beat.buffer;
-      src.connect(voiceGain);
+      src.connect(voiceHp);
       src.start(startCtxTime + beat.start);
     }
   }
-  scheduleProceduralBgm(audioCtx, dest, voiceData.totalDuration, mood, voiceData.sceneDurations);
+  scheduleProceduralBgm(audioCtx, dest, voiceData.totalDuration, mood);
 
   const videoStream = canvas.captureStream(fps);
   const combinedStream = new MediaStream([
@@ -1115,7 +1325,7 @@ export async function renderVerticalShort({
       const segDur = voiceData.sceneDurations[sIdx] || 4.0;
       const activeCue = voiceData.cues.find((c) => elapsed >= c.start && elapsed <= c.end) || null;
 
-      drawSceneFrame(ctx, width, height, assets[sIdx], niche, topic, sIdx, localTime, segDur, activeCue, elapsed);
+      drawSceneFrame(ctx, width, height, assets[sIdx], niche, topic, sIdx, localTime, segDur, activeCue, elapsed, hookText);
 
       if (onProgress) {
         const pct = Math.min(99, Math.round((elapsed / voiceData.totalDuration) * 100));
@@ -1153,13 +1363,25 @@ export function runQualityControl(strategy, script, assets, renderResult) {
   };
 }
 
-export function generateSEO(niche, topic, sourceUrl, script) {
+export function generateSEO(niche, topic, sourceUrl, script, assets = []) {
   let title = `${topic}: The Surprising Truth`;
   if (title.length > 88) title = `${title.slice(0, 85)}...`;
   title = `${title} #Shorts`;
   const nicheTag = `#${niche.replace(/[^A-Za-z0-9]/g, "")}`;
   const hashtags = ["#Shorts", nicheTag, "#DidYouKnow", "#Facts"];
   const tags = [niche, topic, "interesting facts", "science facts", "youtube shorts", "did you know"];
-  const description = `${script.hook}\n\nTopic: ${topic} (${niche})\nVerified Reference: ${sourceUrl}\n\n${hashtags.join(" ")}`;
+  const ccByList = [];
+  const seenAttr = new Set();
+  for (const a of assets || []) {
+    if (a?.licenseInfo && /cc-by/i.test(a.licenseInfo) && a.sourceAttribution) {
+      const line = `${a.sourceAttribution} (${a.licenseInfo})`;
+      if (!seenAttr.has(line)) {
+        seenAttr.add(line);
+        ccByList.push(line);
+      }
+    }
+  }
+  const creditsBlock = ccByList.length ? `\n\nImage Credits (CC-BY):\n${ccByList.join("\n")}` : "";
+  const description = `${script.hook}\n\nTopic: ${topic} (${niche})\nVerified Reference: ${sourceUrl}${creditsBlock}\n\n${hashtags.join(" ")}`;
   return { title: title.slice(0, 100), description, hashtags, tags };
 }

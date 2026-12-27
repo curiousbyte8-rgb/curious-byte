@@ -10,7 +10,7 @@ import {
   researchTopic,
   runQualityControl,
   synthesizeVoicesForScenes,
-} from "./engine.js";
+} from "./engine.js?v=12";
 
 const DB_NAME = "CuriousByteStudioDB";
 const DB_VERSION = 1;
@@ -685,6 +685,7 @@ async function runSingleJob(spec) {
     const renderRes = await renderVerticalShort({
       niche: job.niche,
       topic: job.topic,
+      hookText: script.hook,
       mood: strategy.mood,
       assets,
       voiceData,
@@ -718,7 +719,7 @@ async function runSingleJob(spec) {
     setAgent("quality_control", "IDLE", "QC Passed");
 
     setAgent("seo_specialist", "WORKING", "Generating YouTube SEO metadata");
-    job.seo = generateSEO(job.niche, job.topic, job.sourceUrl, script);
+    job.seo = generateSEO(job.niche, job.topic, job.sourceUrl, script, assets);
     setAgent("seo_specialist", "IDLE", job.seo.title);
 
     job.status = "READY_FOR_UPLOAD";
