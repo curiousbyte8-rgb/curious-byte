@@ -2337,10 +2337,18 @@ export async function encodeLongChapterWebCodecs({
     videoEncoder.close();
     audioEncoder.close();
 
+    const lastV = videoPackets[videoPackets.length - 1];
+    const lastA = audioPackets[audioPackets.length - 1];
+    const actualDur = Math.max(
+      exactDur,
+      lastV ? lastV.timestampSec + lastV.durationSec : 0,
+      lastA ? lastA.timestampSec + lastA.durationSec : 0
+    );
+
     return {
       chapterIndex: chapter.chapterIndex,
       title: chapter.title,
-      durationSec: exactDur,
+      durationSec: Number(actualDur.toFixed(6)),
       neuralActive: voiceData.neuralActive,
       cuesCount: voiceData.cues.length,
       videoCodec,
@@ -2379,19 +2387,24 @@ export async function muxLongChaptersMediabunny(chapterRecords, onProgress = nul
   await output.start();
 
   let offsetSec = 0;
+  let maxVideoTs = -1e-6;
+  let maxAudioTs = -1e-6;
   let sentVideoMeta = false;
   let sentAudioMeta = false;
   const totalChapters = chapterRecords.length;
 
   for (let ci = 0; ci < totalChapters; ci++) {
     const ch = chapterRecords[ci];
+    let chapterEndSec = offsetSec + (Number(ch.durationSec) || 0);
+
     for (const vp of ch.videoPackets) {
-      const pkt = new mb.EncodedPacket(
-        new Uint8Array(vp.data),
-        vp.type,
-        vp.timestampSec + offsetSec,
-        vp.durationSec
-      );
+      const rawTs = Math.max(0, Number(vp.timestampSec) || 0) + offsetSec;
+      const ts = rawTs <= maxVideoTs ? maxVideoTs + 0.000001 : rawTs;
+      const dur = Math.max(0.001, Number(vp.durationSec) || 1 / 24);
+      maxVideoTs = ts;
+      chapterEndSec = Math.max(chapterEndSec, ts + dur);
+
+      const pkt = new mb.EncodedPacket(new Uint8Array(vp.data), vp.type, ts, dur);
       if (!sentVideoMeta && ch.videoDecoderConfig) {
         await videoSource.add(pkt, { decoderConfig: ch.videoDecoderConfig });
         sentVideoMeta = true;
@@ -2401,12 +2414,13 @@ export async function muxLongChaptersMediabunny(chapterRecords, onProgress = nul
     }
 
     for (const ap of ch.audioPackets) {
-      const pkt = new mb.EncodedPacket(
-        new Uint8Array(ap.data),
-        ap.type,
-        ap.timestampSec + offsetSec,
-        ap.durationSec
-      );
+      const rawTs = Math.max(0, Number(ap.timestampSec) || 0) + offsetSec;
+      const ts = rawTs <= maxAudioTs ? maxAudioTs + 0.000001 : rawTs;
+      const dur = Math.max(0.001, Number(ap.durationSec) || 0.02);
+      maxAudioTs = ts;
+      chapterEndSec = Math.max(chapterEndSec, ts + dur);
+
+      const pkt = new mb.EncodedPacket(new Uint8Array(ap.data), ap.type, ts, dur);
       if (!sentAudioMeta && ch.audioDecoderConfig) {
         await audioSource.add(pkt, { decoderConfig: ch.audioDecoderConfig });
         sentAudioMeta = true;
@@ -2415,7 +2429,7 @@ export async function muxLongChaptersMediabunny(chapterRecords, onProgress = nul
       }
     }
 
-    offsetSec += ch.durationSec;
+    offsetSec = Math.max(chapterEndSec, maxVideoTs + 0.001, maxAudioTs + 0.001);
     if (onProgress) onProgress(Math.round(((ci + 1) / totalChapters) * 100));
   }
 
