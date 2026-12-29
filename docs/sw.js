@@ -1,4 +1,4 @@
-const CACHE_NAME = "curious-byte-web-v23";
+const CACHE_NAME = "curious-byte-web-v24";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -36,7 +36,7 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
 
   event.respondWith(
-    fetch(req)
+    fetch(req, { cache: "no-cache" })
       .then((res) => {
         if (res && res.status === 200) {
           const copy = res.clone();

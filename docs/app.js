@@ -21,7 +21,7 @@ import {
   runPromoShortQualityControl,
   runQualityControl,
   synthesizeVoicesForScenes,
-} from "./engine.js?v=23";
+} from "./engine.js?v=24";
 
 const DB_NAME = "CuriousByteStudioDB";
 const DB_VERSION = 2;

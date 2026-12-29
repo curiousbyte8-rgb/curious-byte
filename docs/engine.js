@@ -1437,13 +1437,35 @@ async function resolveEnglishWikipediaTitle(query) {
     u.searchParams.set("format", "json");
     u.searchParams.set("origin", "*");
     const r = await fetch(u.toString());
-    if (!r.ok) return [];
+    if (!r.ok) {
+      throw new Error(`Wikipedia ${lang} search HTTP ${r.status}`);
+    }
     const d = await r.json();
     return (d?.query?.search || []).map((x) => String(x.title || "").trim()).filter(Boolean);
   };
 
   let hits = await trySearch("en", query);
   if (hits.length) return hits;
+
+  // Fallback: opensearch on en.wikipedia.org
+  try {
+    const ou = new URL("https://en.wikipedia.org/w/api.php");
+    ou.searchParams.set("action", "opensearch");
+    ou.searchParams.set("search", query);
+    ou.searchParams.set("limit", "5");
+    ou.searchParams.set("format", "json");
+    ou.searchParams.set("origin", "*");
+    const or = await fetch(ou.toString());
+    if (or.ok) {
+      const od = await or.json();
+      if (Array.isArray(od?.[1])) {
+        hits = od[1].map((x) => String(x || "").trim()).filter(Boolean);
+        if (hits.length) return hits;
+      }
+    }
+  } catch {
+    // Continue to id.wikipedia fallback
+  }
 
   // If user typed a non-English topic (e.g. Indonesian "Hiu"), resolve its English Wikipedia equivalent
   const idHits = await trySearch("id", query);
@@ -1476,6 +1498,7 @@ export async function researchLongTopic({ preferredNiche, topicHint, usedTopics 
     : [...NICHES].sort(() => Math.random() - 0.5);
 
   let lastError = null;
+  const skipReasons = [];
   const maxNiches = topicHint ? 1 : poolNiches.length;
   for (let ni = 0; ni < maxNiches; ni++) {
     const niche = poolNiches[ni];
@@ -1486,9 +1509,20 @@ export async function researchLongTopic({ preferredNiche, topicHint, usedTopics 
     for (const query of seeds) {
       if (!query) continue;
       try {
-        const hits = await resolveEnglishWikipediaTitle(query);
+        let hits = await resolveEnglishWikipediaTitle(query);
+        if (!hits.length && topicHint) {
+          hits = [query];
+        }
+        if (!hits.length) {
+          skipReasons.push(`no hits for "${query}"`);
+          continue;
+        }
         for (const title of hits.slice(0, 5)) {
-          if (!title || (!topicHint && usedSet.has(title.toLowerCase()))) continue;
+          if (!title) continue;
+          if (!topicHint && usedSet.has(title.toLowerCase())) {
+            skipReasons.push(`used "${title}"`);
+            continue;
+          }
 
           // Single CORS-safe w/api.php call for full extract + canonical URL + disambiguation check
           const fullUrl = new URL("https://en.wikipedia.org/w/api.php");
@@ -1504,10 +1538,16 @@ export async function researchLongTopic({ preferredNiche, topicHint, usedTopics 
           if (!fResp.ok) throw new Error(`Wikipedia extract HTTP ${fResp.status}`);
           const fData = await fResp.json();
           const page = Object.values(fData?.query?.pages || {})[0];
-          if (!page || page.missing !== undefined || page.pageprops?.disambiguation !== undefined) continue;
+          if (!page || page.missing !== undefined || page.pageprops?.disambiguation !== undefined) {
+            skipReasons.push(`missing/disambig "${title}"`);
+            continue;
+          }
 
           let longText = (page.extract || "").trim();
-          if (longText.length < 220) continue;
+          if (longText.length < 220) {
+            skipReasons.push(`short(${longText.length}) "${title}"`);
+            continue;
+          }
           const resolvedTitle = page.title || title;
           const slug = encodeURIComponent(resolvedTitle.replace(/ /g, "_"));
           const relatedSources = [];
@@ -1572,8 +1612,11 @@ export async function researchLongTopic({ preferredNiche, topicHint, usedTopics 
     }
   }
 
+  const diag = lastError
+    ? `: ${lastError.message}`
+    : ` (${skipReasons.slice(0, 3).join("; ") || "no qualifying Wikipedia article found"})`;
   throw new Error(
-    `Long Video source fetch failed${lastError ? `: ${lastError.message}` : " (no qualifying Wikipedia article found)"}. Long mode requires live Wikipedia sources.`
+    `Long Video source fetch failed${diag}. Long mode requires live Wikipedia sources.`
   );
 }
 
