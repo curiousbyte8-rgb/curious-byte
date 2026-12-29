@@ -1427,114 +1427,148 @@ export function isWebCodecsSupported() {
   );
 }
 
+async function resolveEnglishWikipediaTitle(query) {
+  const trySearch = async (lang, q) => {
+    const u = new URL(`https://${lang}.wikipedia.org/w/api.php`);
+    u.searchParams.set("action", "query");
+    u.searchParams.set("list", "search");
+    u.searchParams.set("srsearch", q);
+    u.searchParams.set("srlimit", "5");
+    u.searchParams.set("format", "json");
+    u.searchParams.set("origin", "*");
+    const r = await fetch(u.toString());
+    if (!r.ok) return [];
+    const d = await r.json();
+    return (d?.query?.search || []).map((x) => String(x.title || "").trim()).filter(Boolean);
+  };
+
+  let hits = await trySearch("en", query);
+  if (hits.length) return hits;
+
+  // If user typed a non-English topic (e.g. Indonesian "Hiu"), resolve its English Wikipedia equivalent
+  const idHits = await trySearch("id", query);
+  for (const idTitle of idHits.slice(0, 3)) {
+    const lu = new URL("https://id.wikipedia.org/w/api.php");
+    lu.searchParams.set("action", "query");
+    lu.searchParams.set("prop", "langlinks");
+    lu.searchParams.set("titles", idTitle);
+    lu.searchParams.set("lllang", "en");
+    lu.searchParams.set("format", "json");
+    lu.searchParams.set("origin", "*");
+    const lr = await fetch(lu.toString());
+    if (!lr.ok) continue;
+    const ld = await lr.json();
+    const pages = Object.values(ld?.query?.pages || {});
+    const enTitle = pages[0]?.langlinks?.[0]?.["*"];
+    if (enTitle) hits.push(enTitle);
+  }
+  return hits;
+}
+
 /**
  * Long-mode research: NEVER uses OFFLINE_VERIFIED_POOL (Revision 4).
- * Fetches full-article Wikipedia text (up to 25,000 chars) and throws explicitly on failure.
+ * Fetches full-article Wikipedia text via CORS-safe w/api.php and throws explicitly on failure.
  */
 export async function researchLongTopic({ preferredNiche, topicHint, usedTopics = [] }) {
   const usedSet = new Set(usedTopics.map((t) => String(t).toLowerCase()));
   const poolNiches = preferredNiche && NICHES.includes(preferredNiche)
     ? [preferredNiche]
-    : [...NICHES].sort(() => Math.random() - 0.5).slice(0, 3);
+    : [...NICHES].sort(() => Math.random() - 0.5);
 
   let lastError = null;
-  for (const niche of poolNiches) {
-    const seeds = [...(NICHE_SEED_QUERIES[niche] || ["Science fact"])].sort(() => Math.random() - 0.5);
-    const query = (topicHint || seeds[0]).trim();
-    try {
-      const searchUrl = new URL("https://en.wikipedia.org/w/api.php");
-      searchUrl.searchParams.set("action", "query");
-      searchUrl.searchParams.set("list", "search");
-      searchUrl.searchParams.set("srsearch", query);
-      searchUrl.searchParams.set("srlimit", "5");
-      searchUrl.searchParams.set("format", "json");
-      searchUrl.searchParams.set("origin", "*");
+  const maxNiches = topicHint ? 1 : poolNiches.length;
+  for (let ni = 0; ni < maxNiches; ni++) {
+    const niche = poolNiches[ni];
+    const seeds = topicHint
+      ? [topicHint.trim()]
+      : [...(NICHE_SEED_QUERIES[niche] || ["Science fact"])].sort(() => Math.random() - 0.5).slice(0, 3);
 
-      const sResp = await fetch(searchUrl.toString());
-      if (!sResp.ok) throw new Error(`Wikipedia search HTTP ${sResp.status}`);
-      const sData = await sResp.json();
-      const hits = sData?.query?.search || [];
-      for (const hit of hits.slice(0, 4)) {
-        const title = (hit.title || "").trim();
-        if (!title || (!topicHint && usedSet.has(title.toLowerCase()))) continue;
-        const slug = encodeURIComponent(title.replace(/ /g, "_"));
-        const sumResp = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`);
-        if (!sumResp.ok) continue;
-        const sumData = await sumResp.json();
-        if (sumData.type === "disambiguation") continue;
-        const summaryText = (sumData.extract || "").trim();
-        if (summaryText.length < 180) continue;
+    for (const query of seeds) {
+      if (!query) continue;
+      try {
+        const hits = await resolveEnglishWikipediaTitle(query);
+        for (const title of hits.slice(0, 5)) {
+          if (!title || (!topicHint && usedSet.has(title.toLowerCase()))) continue;
 
-        const fullUrl = new URL("https://en.wikipedia.org/w/api.php");
-        fullUrl.searchParams.set("action", "query");
-        fullUrl.searchParams.set("prop", "extracts");
-        fullUrl.searchParams.set("explaintext", "1");
-        fullUrl.searchParams.set("titles", title);
-        fullUrl.searchParams.set("format", "json");
-        fullUrl.searchParams.set("origin", "*");
-        const fResp = await fetch(fullUrl.toString());
-        if (!fResp.ok) throw new Error(`Wikipedia full extract HTTP ${fResp.status}`);
-        const fData = await fResp.json();
-        const pages = Object.values(fData?.query?.pages || {});
-        let longText = (pages[0]?.extract || summaryText).trim();
-        const relatedSources = [];
+          // Single CORS-safe w/api.php call for full extract + canonical URL + disambiguation check
+          const fullUrl = new URL("https://en.wikipedia.org/w/api.php");
+          fullUrl.searchParams.set("action", "query");
+          fullUrl.searchParams.set("prop", "extracts|info|pageprops");
+          fullUrl.searchParams.set("inprop", "url");
+          fullUrl.searchParams.set("explaintext", "1");
+          fullUrl.searchParams.set("redirects", "1");
+          fullUrl.searchParams.set("titles", title);
+          fullUrl.searchParams.set("format", "json");
+          fullUrl.searchParams.set("origin", "*");
+          const fResp = await fetch(fullUrl.toString());
+          if (!fResp.ok) throw new Error(`Wikipedia extract HTTP ${fResp.status}`);
+          const fData = await fResp.json();
+          const page = Object.values(fData?.query?.pages || {})[0];
+          if (!page || page.missing !== undefined || page.pageprops?.disambiguation !== undefined) continue;
 
-        // If main article is shorter than ~1,200 words, fetch up to 2 directly related Wikipedia articles
-        if (longText.split(/\s+/).length < 1200) {
-          try {
-            const linkUrl = new URL("https://en.wikipedia.org/w/api.php");
-            linkUrl.searchParams.set("action", "query");
-            linkUrl.searchParams.set("prop", "links");
-            linkUrl.searchParams.set("titles", title);
-            linkUrl.searchParams.set("plnamespace", "0");
-            linkUrl.searchParams.set("pllimit", "10");
-            linkUrl.searchParams.set("format", "json");
-            linkUrl.searchParams.set("origin", "*");
-            const lResp = await fetch(linkUrl.toString());
-            if (lResp.ok) {
-              const lData = await lResp.json();
-              const linkPages = Object.values(lData?.query?.pages || {});
-              const candidates = (linkPages[0]?.links || []).map((x) => x.title).filter(Boolean).slice(0, 4);
-              for (const relTitle of candidates) {
-                if (relatedSources.length >= 2) break;
-                const rUrl = new URL("https://en.wikipedia.org/w/api.php");
-                rUrl.searchParams.set("action", "query");
-                rUrl.searchParams.set("prop", "extracts");
-                rUrl.searchParams.set("explaintext", "1");
-                rUrl.searchParams.set("titles", relTitle);
-                rUrl.searchParams.set("format", "json");
-                rUrl.searchParams.set("origin", "*");
-                const rr = await fetch(rUrl.toString());
-                if (!rr.ok) continue;
-                const rd = await rr.json();
-                const rp = Object.values(rd?.query?.pages || {})[0];
-                const rt = (rp?.extract || "").trim();
-                if (rt.split(/\s+/).length >= 180) {
-                  const relSlug = encodeURIComponent(relTitle.replace(/ /g, "_"));
-                  relatedSources.push({
-                    title: relTitle,
-                    url: `https://en.wikipedia.org/wiki/${relSlug}`,
-                  });
-                  longText += `\n\n== Related: ${relTitle} ==\n${rt.slice(0, 12000)}`;
+          let longText = (page.extract || "").trim();
+          if (longText.length < 220) continue;
+          const resolvedTitle = page.title || title;
+          const slug = encodeURIComponent(resolvedTitle.replace(/ /g, "_"));
+          const relatedSources = [];
+
+          // If main article is shorter than ~1,200 words, fetch up to 2 directly related Wikipedia articles
+          if (longText.split(/\s+/).length < 1200) {
+            try {
+              const linkUrl = new URL("https://en.wikipedia.org/w/api.php");
+              linkUrl.searchParams.set("action", "query");
+              linkUrl.searchParams.set("prop", "links");
+              linkUrl.searchParams.set("titles", resolvedTitle);
+              linkUrl.searchParams.set("plnamespace", "0");
+              linkUrl.searchParams.set("pllimit", "10");
+              linkUrl.searchParams.set("format", "json");
+              linkUrl.searchParams.set("origin", "*");
+              const lResp = await fetch(linkUrl.toString());
+              if (lResp.ok) {
+                const lData = await lResp.json();
+                const linkPages = Object.values(lData?.query?.pages || {});
+                const candidates = (linkPages[0]?.links || []).map((x) => x.title).filter(Boolean).slice(0, 4);
+                for (const relTitle of candidates) {
+                  if (relatedSources.length >= 2) break;
+                  const rUrl = new URL("https://en.wikipedia.org/w/api.php");
+                  rUrl.searchParams.set("action", "query");
+                  rUrl.searchParams.set("prop", "extracts");
+                  rUrl.searchParams.set("explaintext", "1");
+                  rUrl.searchParams.set("titles", relTitle);
+                  rUrl.searchParams.set("format", "json");
+                  rUrl.searchParams.set("origin", "*");
+                  const rr = await fetch(rUrl.toString());
+                  if (!rr.ok) continue;
+                  const rd = await rr.json();
+                  const rp = Object.values(rd?.query?.pages || {})[0];
+                  const rt = (rp?.extract || "").trim();
+                  if (rt.split(/\s+/).length >= 180) {
+                    const relSlug = encodeURIComponent(relTitle.replace(/ /g, "_"));
+                    relatedSources.push({
+                      title: relTitle,
+                      url: `https://en.wikipedia.org/wiki/${relSlug}`,
+                    });
+                    longText += `\n\n== Related: ${relTitle} ==\n${rt.slice(0, 12000)}`;
+                  }
                 }
               }
+            } catch {
+              // Keep main article if related fetch fails
             }
-          } catch {
-            // Keep main article if related fetch fails
           }
-        }
 
-        return {
-          niche,
-          title,
-          sourceUrl: sumData?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${slug}`,
-          relatedSources,
-          extract: longText.slice(0, 60000),
-          fromNetwork: true,
-        };
+          return {
+            niche,
+            title: resolvedTitle,
+            sourceUrl: page.fullurl || `https://en.wikipedia.org/wiki/${slug}`,
+            relatedSources,
+            extract: longText.slice(0, 60000),
+            fromNetwork: true,
+          };
+        }
+      } catch (err) {
+        lastError = err;
       }
-    } catch (err) {
-      lastError = err;
     }
   }
 
@@ -1815,25 +1849,28 @@ export async function buildLongSceneVisuals(niche, topic, beats, targetWidth = 1
 
     let chosen = null;
     for (const item of scored.slice(0, 3)) {
-      const bmp = await loadImageBitmapFromUrl(item.cand.imgUrl, targetWidth);
-      if (bmp) {
-        const w = bmp.width;
-        const h = bmp.height;
-        bmp.close(); // Release immediately; chapter encoder loads per chapter to save RAM!
-        usedUrls.add(item.cand.imgUrl);
-        chosen = {
-          imgUrl: item.cand.imgUrl,
-          licenseInfo: item.cand.licenseInfo || "WIKIPEDIA-FREE-MEDIA",
-          sourceAttribution: item.cand.attribution || "Wikimedia / Wikipedia",
-          relevanceScore: item.score,
-          matchedDescription: (item.cand.imageDescription || item.cand.objectName || "").slice(0, 160),
-          width: w,
-          height: h,
-          reused: false,
-        };
-        verifiedMeta.push(chosen);
-        break;
+      let w = Number(item.cand.width || 0);
+      let h = Number(item.cand.height || 0);
+      if (w < 400 || h < 300) {
+        const bmp = await loadImageBitmapFromUrl(item.cand.imgUrl, targetWidth);
+        if (!bmp) continue;
+        w = bmp.width;
+        h = bmp.height;
+        bmp.close();
       }
+      usedUrls.add(item.cand.imgUrl);
+      chosen = {
+        imgUrl: item.cand.imgUrl,
+        licenseInfo: item.cand.licenseInfo || "WIKIPEDIA-FREE-MEDIA",
+        sourceAttribution: item.cand.attribution || "Wikimedia / Wikipedia",
+        relevanceScore: item.score,
+        matchedDescription: (item.cand.imageDescription || item.cand.objectName || "").slice(0, 160),
+        width: w,
+        height: h,
+        reused: false,
+      };
+      verifiedMeta.push(chosen);
+      break;
     }
 
     if (!chosen && verifiedMeta.length > 0) {
@@ -2116,11 +2153,13 @@ export async function encodeLongChapterWebCodecs({
     const videoCodec = (await mb.getFirstEncodableVideoCodec(["avc", "vp9", "vp8"], { width, height })) || "avc";
     const audioCodec = (await mb.getFirstEncodableAudioCodec(["aac", "opus"], { numberOfChannels: 2, sampleRate })) || "opus";
 
-    const webCodecsVideoMap = { avc: "avc1.42E01F", vp9: "vp09.00.10.08", vp8: "vp8" };
+    const avcCodec = width >= 1920 ? "avc1.42E028" : "avc1.42E01F";
+    const webCodecsVideoMap = { avc: avcCodec, vp9: "vp09.00.10.08", vp8: "vp8" };
     const webCodecsAudioMap = { aac: "mp4a.40.2", opus: "opus" };
-    const vCodecStr = webCodecsVideoMap[videoCodec] || "avc1.42E01F";
+    const vCodecStr = webCodecsVideoMap[videoCodec] || avcCodec;
     const aCodecStr = webCodecsAudioMap[audioCodec] || "opus";
 
+    let encoderFailure = null;
     const videoPackets = [];
     let videoDecoderConfig = null;
     const videoEncoder = new VideoEncoder({
@@ -2136,7 +2175,7 @@ export async function encodeLongChapterWebCodecs({
         });
       },
       error: (err) => {
-        throw err;
+        encoderFailure = err;
       },
     });
     videoEncoder.configure({
@@ -2162,7 +2201,7 @@ export async function encodeLongChapterWebCodecs({
         });
       },
       error: (err) => {
-        throw err;
+        encoderFailure = err;
       },
     });
     audioEncoder.configure({
@@ -2172,9 +2211,10 @@ export async function encodeLongChapterWebCodecs({
       bitrate: 128_000,
     });
 
-    // Encode audio in 2048-sample chunks
+    // Encode audio in 2048-sample chunks with backpressure so mobile hardware encoders don't overflow
     const blockSamples = 2048;
     for (let offset = 0; offset < mixedAudio.length; offset += blockSamples) {
+      if (encoderFailure) throw encoderFailure;
       if (shouldAbort && shouldAbort()) throw new Error("Chapter paused or stopped");
       const count = Math.min(blockSamples, mixedAudio.length - offset);
       const planar = new Float32Array(count * 2);
@@ -2190,6 +2230,9 @@ export async function encodeLongChapterWebCodecs({
       });
       audioEncoder.encode(audioData);
       audioData.close();
+      if (audioEncoder.encodeQueueSize > 16) {
+        await new Promise((r) => setTimeout(r, 8));
+      }
     }
 
     // Encode video frames at exact 1/fps cadence

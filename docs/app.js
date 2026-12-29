@@ -21,7 +21,7 @@ import {
   runPromoShortQualityControl,
   runQualityControl,
   synthesizeVoicesForScenes,
-} from "./engine.js?v=22";
+} from "./engine.js?v=23";
 
 const DB_NAME = "CuriousByteStudioDB";
 const DB_VERSION = 2;
@@ -906,9 +906,9 @@ async function runLongVideoJob(longJobId) {
     let renderRes = null;
 
     if (webCodecsOk) {
-      // Stage 2: Per-chapter WebCodecs encode + IndexedDB checkpointing (resumable across page refresh!)
+      // Stage 2: Per-chapter WebCodecs encode + IndexedDB checkpointing (keep only metadata in RAM!)
       let offsetSec = 0;
-      const chapterRecords = [];
+      const chapterMetaList = [];
       for (let ci = 0; ci < chapters.length; ci++) {
         if (state.factoryState === "PAUSED" || state.factoryState === "STOPPED") {
           job.status = state.factoryState === "PAUSED" ? "PAUSED" : "STOPPED";
@@ -922,7 +922,7 @@ async function runLongVideoJob(longJobId) {
         if (completedSet.has(ci)) {
           const existingRec = await idbGet("longChapters", chKey);
           if (existingRec) {
-            chapterRecords.push(existingRec);
+            chapterMetaList.push({ chKey, durationSec: existingRec.durationSec });
             offsetSec += existingRec.durationSec;
             continue;
           }
@@ -962,7 +962,7 @@ async function runLongVideoJob(longJobId) {
           job.completedChapters = [...completedSet].sort((a, b) => a - b);
           job.failedChapterIndex = null;
           await idbPut("longJobs", job);
-          chapterRecords.push(rec);
+          chapterMetaList.push({ chKey, durationSec: rec.durationSec });
           offsetSec += rec.durationSec;
           addLog(`Long #${job.id}: Chapter ${ci + 1}/${chapters.length} encoded (${rec.durationSec}s).`, "INFO", "video_editor");
           renderLongJobs();
@@ -985,12 +985,18 @@ async function runLongVideoJob(longJobId) {
         }
       }
 
-      // Stage 3: Single-pass Mediabunny mux with sequential timestamps (Revision 1)
-      setRenderBanner(true, `Long #${job.id}: Muxing ${chapterRecords.length} chapters via Mediabunny...`, 74);
+      // Stage 3: Load chapters sequentially from IndexedDB and mux ONCE via Mediabunny
+      setRenderBanner(true, `Long #${job.id}: Muxing ${chapterMetaList.length} chapters via Mediabunny...`, 74);
       setAgent("video_editor", "WORKING", "Muxing chapters (Mediabunny)");
-      renderRes = await muxLongChaptersMediabunny(chapterRecords, (mPct) => {
+      const loadedChapters = [];
+      for (const meta of chapterMetaList) {
+        const rec = await idbGet("longChapters", meta.chKey);
+        if (rec) loadedChapters.push(rec);
+      }
+      renderRes = await muxLongChaptersMediabunny(loadedChapters, (mPct) => {
         setRenderBanner(true, `Long #${job.id}: Muxing final MP4 (${mPct}%)`, 74 + Math.round(mPct * 0.08));
       });
+      loadedChapters.length = 0;
       setAgent("video_editor", "IDLE", `${(renderRes.blob.size / (1024 * 1024)).toFixed(2)} MB (${renderRes.muxer})`);
     } else {
       // Fallback when browser lacks WebCodecs
