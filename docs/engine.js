@@ -497,7 +497,7 @@ const PEOPLE_BLOCK_TERMS = [
   "player", "actor", "singer", "politician", "wedding", "festival", "protest",
 ];
 
-function scoreImageRelevance(candidate, caption = "", vquery = "", topic = "") {
+function scoreImageRelevance(candidate, caption = "", vquery = "", topic = "", preferLandscape = false) {
   const safeCaption = String(caption || "");
   const safeQuery = String(vquery || "");
   const safeTopic = String(topic || "");
@@ -525,6 +525,11 @@ function scoreImageRelevance(candidate, caption = "", vquery = "", topic = "") {
   if (safeQuery.length >= 4 && metaBlob.includes(safeQuery.toLowerCase())) score += 3.0;
   if (safeTopic.length >= 4 && metaBlob.includes(safeTopic.toLowerCase())) score += 1.5;
   if (candidate.width >= 800 && candidate.height >= 600) score += 1.0;
+  if (preferLandscape && candidate.width > 0 && candidate.height > 0) {
+    const ratio = candidate.width / candidate.height;
+    if (ratio >= 1.25) score += 3.5;
+    else if (ratio < 0.9) score -= 1.5;
+  }
   if (candidate.imageDescription) score += 0.5;
 
   const narrationLower = `${safeCaption} ${safeQuery}`.toLowerCase();
@@ -916,7 +921,7 @@ function smoothAndNormalizeSpeechBuffer(buffer, targetRms = 0.115) {
   return buffer;
 }
 
-export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBeatProgress, onWarning) {
+export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBeatProgress, onWarning, minTotalDuration = 30.0) {
   let session = null;
   try {
     session = await preloadPiperVoice(voiceId, (pct) => {
@@ -970,9 +975,9 @@ export async function synthesizeVoicesForScenes(scenes, voiceId, audioCtx, onBea
     cursorSec += spokenDur;
   }
 
-  const totalDuration = Math.max(30.0, Number((cursorSec + 0.5).toFixed(2)));
-  if (cursorSec + 0.5 < 30.0 && sceneDurations.length) {
-    sceneDurations[sceneDurations.length - 1] += Number((30.0 - cursorSec - 0.5).toFixed(2));
+  const totalDuration = Math.max(minTotalDuration, Number((cursorSec + 0.35).toFixed(2)));
+  if (minTotalDuration > 0 && cursorSec + 0.35 < minTotalDuration && sceneDurations.length) {
+    sceneDurations[sceneDurations.length - 1] += Number((minTotalDuration - cursorSec - 0.35).toFixed(2));
   }
 
   return {
@@ -1384,4 +1389,1233 @@ export function generateSEO(niche, topic, sourceUrl, script, assets = []) {
   const creditsBlock = ccByList.length ? `\n\nImage Credits (CC-BY):\n${ccByList.join("\n")}` : "";
   const description = `${script.hook}\n\nTopic: ${topic} (${niche})\nVerified Reference: ${sourceUrl}${creditsBlock}\n\n${hashtags.join(" ")}`;
   return { title: title.slice(0, 100), description, hashtags, tags };
+}
+
+// ============================================================================
+// LONG VIDEO MODE (16:9 Horizontal, Chapter-Based WebCodecs + Mediabunny, 3 Promo Shorts)
+// ============================================================================
+
+const MEDIABUNNY_CDN_URLS = [
+  "https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/+esm",
+  "https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/dist/bundles/mediabunny.mjs",
+];
+let mediabunnyModulePromise = null;
+
+async function getMediabunnyModule() {
+  if (!mediabunnyModulePromise) {
+    mediabunnyModulePromise = (async () => {
+      let lastErr = null;
+      for (const u of MEDIABUNNY_CDN_URLS) {
+        try {
+          return await import(u);
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr || new Error("Failed to load Mediabunny");
+    })();
+  }
+  return mediabunnyModulePromise;
+}
+
+export function isWebCodecsSupported() {
+  return (
+    typeof VideoEncoder !== "undefined" &&
+    typeof AudioEncoder !== "undefined" &&
+    typeof VideoFrame !== "undefined" &&
+    typeof AudioData !== "undefined"
+  );
+}
+
+/**
+ * Long-mode research: NEVER uses OFFLINE_VERIFIED_POOL (Revision 4).
+ * Fetches full-article Wikipedia text (up to 25,000 chars) and throws explicitly on failure.
+ */
+export async function researchLongTopic({ preferredNiche, topicHint, usedTopics = [] }) {
+  const usedSet = new Set(usedTopics.map((t) => String(t).toLowerCase()));
+  const poolNiches = preferredNiche && NICHES.includes(preferredNiche)
+    ? [preferredNiche]
+    : [...NICHES].sort(() => Math.random() - 0.5).slice(0, 3);
+
+  let lastError = null;
+  for (const niche of poolNiches) {
+    const seeds = [...(NICHE_SEED_QUERIES[niche] || ["Science fact"])].sort(() => Math.random() - 0.5);
+    const query = (topicHint || seeds[0]).trim();
+    try {
+      const searchUrl = new URL("https://en.wikipedia.org/w/api.php");
+      searchUrl.searchParams.set("action", "query");
+      searchUrl.searchParams.set("list", "search");
+      searchUrl.searchParams.set("srsearch", query);
+      searchUrl.searchParams.set("srlimit", "5");
+      searchUrl.searchParams.set("format", "json");
+      searchUrl.searchParams.set("origin", "*");
+
+      const sResp = await fetch(searchUrl.toString());
+      if (!sResp.ok) throw new Error(`Wikipedia search HTTP ${sResp.status}`);
+      const sData = await sResp.json();
+      const hits = sData?.query?.search || [];
+      for (const hit of hits.slice(0, 4)) {
+        const title = (hit.title || "").trim();
+        if (!title || (!topicHint && usedSet.has(title.toLowerCase()))) continue;
+        const slug = encodeURIComponent(title.replace(/ /g, "_"));
+        const sumResp = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`);
+        if (!sumResp.ok) continue;
+        const sumData = await sumResp.json();
+        if (sumData.type === "disambiguation") continue;
+        const summaryText = (sumData.extract || "").trim();
+        if (summaryText.length < 180) continue;
+
+        const fullUrl = new URL("https://en.wikipedia.org/w/api.php");
+        fullUrl.searchParams.set("action", "query");
+        fullUrl.searchParams.set("prop", "extracts");
+        fullUrl.searchParams.set("explaintext", "1");
+        fullUrl.searchParams.set("titles", title);
+        fullUrl.searchParams.set("format", "json");
+        fullUrl.searchParams.set("origin", "*");
+        const fResp = await fetch(fullUrl.toString());
+        if (!fResp.ok) throw new Error(`Wikipedia full extract HTTP ${fResp.status}`);
+        const fData = await fResp.json();
+        const pages = Object.values(fData?.query?.pages || {});
+        let longText = (pages[0]?.extract || summaryText).trim();
+        const relatedSources = [];
+
+        // If main article is shorter than ~1,200 words, fetch up to 2 directly related Wikipedia articles
+        if (longText.split(/\s+/).length < 1200) {
+          try {
+            const linkUrl = new URL("https://en.wikipedia.org/w/api.php");
+            linkUrl.searchParams.set("action", "query");
+            linkUrl.searchParams.set("prop", "links");
+            linkUrl.searchParams.set("titles", title);
+            linkUrl.searchParams.set("plnamespace", "0");
+            linkUrl.searchParams.set("pllimit", "10");
+            linkUrl.searchParams.set("format", "json");
+            linkUrl.searchParams.set("origin", "*");
+            const lResp = await fetch(linkUrl.toString());
+            if (lResp.ok) {
+              const lData = await lResp.json();
+              const linkPages = Object.values(lData?.query?.pages || {});
+              const candidates = (linkPages[0]?.links || []).map((x) => x.title).filter(Boolean).slice(0, 4);
+              for (const relTitle of candidates) {
+                if (relatedSources.length >= 2) break;
+                const rUrl = new URL("https://en.wikipedia.org/w/api.php");
+                rUrl.searchParams.set("action", "query");
+                rUrl.searchParams.set("prop", "extracts");
+                rUrl.searchParams.set("explaintext", "1");
+                rUrl.searchParams.set("titles", relTitle);
+                rUrl.searchParams.set("format", "json");
+                rUrl.searchParams.set("origin", "*");
+                const rr = await fetch(rUrl.toString());
+                if (!rr.ok) continue;
+                const rd = await rr.json();
+                const rp = Object.values(rd?.query?.pages || {})[0];
+                const rt = (rp?.extract || "").trim();
+                if (rt.split(/\s+/).length >= 180) {
+                  const relSlug = encodeURIComponent(relTitle.replace(/ /g, "_"));
+                  relatedSources.push({
+                    title: relTitle,
+                    url: `https://en.wikipedia.org/wiki/${relSlug}`,
+                  });
+                  longText += `\n\n== Related: ${relTitle} ==\n${rt.slice(0, 12000)}`;
+                }
+              }
+            }
+          } catch {
+            // Keep main article if related fetch fails
+          }
+        }
+
+        return {
+          niche,
+          title,
+          sourceUrl: sumData?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${slug}`,
+          relatedSources,
+          extract: longText.slice(0, 60000),
+          fromNetwork: true,
+        };
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw new Error(
+    `Long Video source fetch failed${lastError ? `: ${lastError.message}` : " (no qualifying Wikipedia article found)"}. Long mode requires live Wikipedia sources.`
+  );
+}
+
+function parseArticleSections(fullText, topic) {
+  const lines = String(fullText || "").split(/\r?\n/);
+  const sections = [];
+  let currentTitle = "Overview";
+  let buf = [];
+
+  const flush = () => {
+    const joined = buf.join(" ").replace(/\s+/g, " ").trim();
+    if (joined.length >= 60) {
+      const sents = splitSentences(joined)
+        .map((s) => s.replace(/\([^)]*\)/g, "").replace(/\s+/g, " ").replace(/\s+([,.;:!?])/g, "$1").trim())
+        .filter((s) => s.length >= 26 && s.length <= 360);
+      if (sents.length) {
+        sections.push({ heading: currentTitle, sentences: sents });
+      }
+    }
+    buf = [];
+  };
+
+  const skipHeadings = new Set([
+    "see also", "references", "external links", "further reading", "notes", "bibliography", "sources",
+  ]);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const hMatch = line.match(/^={2,4}\s*(.+?)\s*={2,4}$/);
+    if (hMatch) {
+      flush();
+      const h = hMatch[1].trim();
+      currentTitle = skipHeadings.has(h.toLowerCase()) ? "__SKIP__" : h;
+      continue;
+    }
+    if (currentTitle !== "__SKIP__" && line) {
+      buf.push(line);
+    }
+  }
+  flush();
+
+  if (!sections.length) {
+    const fallbackSents = splitSentences(fullText)
+      .map((s) => s.replace(/\([^)]*\)/g, "").replace(/\s+/g, " ").trim())
+      .filter((s) => s.length >= 24 && s.length <= 240);
+    if (fallbackSents.length) {
+      sections.push({ heading: topic, sentences: fallbackSents });
+    }
+  }
+  return sections;
+}
+
+function splitBeatsForChapter(text, topic, visualQueryHint) {
+  const words = String(text || "").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  // 140-150 WPM ~= 2.4 words/sec -> 5-8s per beat ~= 12-18 words per visual beat
+  const targetWordsPerBeat = 15;
+  const beats = [];
+  for (let i = 0; i < words.length; i += targetWordsPerBeat) {
+    const slice = words.slice(i, i + targetWordsPerBeat);
+    if (slice.length < 6 && beats.length > 0) {
+      beats[beats.length - 1] += " " + slice.join(" ");
+    } else {
+      beats.push(slice.join(" "));
+    }
+  }
+  return beats.map((b) => ({
+    caption: b.trim(),
+    visualQuery: visualQueryHint || topic,
+  }));
+}
+
+/**
+ * Generates a structured Long Video script:
+ * hook -> mainQuestion -> 3-5 chapters -> climax -> answer (marked isAnswer: true) -> closing.
+ * Never repeats or fabricates sentences to pad duration; reports shortfallWarning if source is shorter.
+ */
+export function generateLongScript(strategy, targetMinutes = 4) {
+  const topic = strategy.topic;
+  const clampedTargetMin = Math.min(8, Math.max(1, Number(targetMinutes) || 4));
+  // Piper neural voice speaks ~150-160 WPM; target 150 WPM (capped at 1140 words for <= 8:00)
+  const targetWords = Math.min(1140, Math.round(clampedTargetMin * 150));
+  const sections = parseArticleSections(strategy.sourceSummary, topic);
+
+  const allUniqueSents = [];
+  const seenSent = new Set();
+  for (const sec of sections) {
+    for (const s of sec.sentences) {
+      const key = s.toLowerCase();
+      if (!seenSent.has(key)) {
+        seenSent.add(key);
+        allUniqueSents.push({ heading: sec.heading, text: s });
+      }
+    }
+  }
+
+  if (allUniqueSents.length < 4) {
+    throw new Error(`Insufficient verified sentences in Wikipedia article for "${topic}".`);
+  }
+
+  const plainSents = allUniqueSents.map((x) => x.text);
+  const { hook, sourceSentence } = buildStrongHook(topic, plainSents);
+  const usedKeys = new Set([hook.toLowerCase()]);
+  if (sourceSentence) usedKeys.add(sourceSentence.toLowerCase());
+
+  const mainQuestion = `Why does ${topic} work in a way that still surprises modern scientists?`;
+  const introFactObj = allUniqueSents.find((x) => !usedKeys.has(x.text.toLowerCase())) || allUniqueSents[0];
+  usedKeys.add(introFactObj.text.toLowerCase());
+
+  const remaining = allUniqueSents.filter((x) => !usedKeys.has(x.text.toLowerCase()));
+  const totalAvailableWords = remaining.reduce((acc, x) => acc + x.text.split(/\s+/).length, 0) +
+    hook.split(/\s+/).length + mainQuestion.split(/\s+/).length + introFactObj.text.split(/\s+/).length + 45;
+
+  let shortfallWarning = "";
+  if (totalAvailableWords < targetWords * 0.78) {
+    const estMin = Math.max(0.5, totalAvailableWords / 145).toFixed(1);
+    shortfallWarning = `Wikipedia article for "${topic}" only had enough non-repeated facts for ~${estMin} min (${totalAvailableWords} words vs ${targetWords} target). Built shorter video without padding.`;
+  }
+
+  const desiredWords = Math.min(targetWords, Math.min(1160, totalAvailableWords));
+  const chapters = [];
+
+  // Chapter 0: Hook + Main Question + Context
+  const introText = `${hook} ${mainQuestion} ${introFactObj.text}`.trim();
+  chapters.push({
+    chapterIndex: 0,
+    title: "The Mystery",
+    role: "hook_intro",
+    isAnswer: false,
+    isClosing: false,
+    narration: introText,
+    beats: splitBeatsForChapter(introText, topic, topic),
+  });
+
+  // Middle chapters (3-5 chapters depending on available facts & target duration)
+  const midTargetCount = clampedTargetMin <= 1 ? 3 : Math.min(5, Math.max(3, Math.round(clampedTargetMin * 0.65)));
+  let wordBudgetUsed = introText.split(/\s+/).length;
+
+  // Reserve ~35% of remaining facts for Climax + Answer
+  const reserveForEnd = Math.min(remaining.length, Math.max(2, Math.floor(remaining.length * 0.28)));
+  const middlePool = remaining.slice(0, Math.max(0, remaining.length - reserveForEnd));
+  const endPool = remaining.slice(Math.max(0, remaining.length - reserveForEnd));
+
+  const perMidTarget = clampedTargetMin <= 1
+    ? 18
+    : Math.max(28, Math.floor((desiredWords * 0.58) / midTargetCount));
+  let mpIdx = 0;
+  for (let c = 0; c < midTargetCount && mpIdx < middlePool.length; c++) {
+    const chunkSents = [];
+    let chWords = 0;
+    let heading = middlePool[mpIdx].heading || `Chapter ${c + 1}`;
+    if (heading === "Overview") heading = `${topic}: Key Evidence`;
+    while (mpIdx < middlePool.length && (chWords < perMidTarget || chunkSents.length === 0)) {
+      chunkSents.push(middlePool[mpIdx].text);
+      chWords += middlePool[mpIdx].text.split(/\s+/).length;
+      mpIdx++;
+      if (clampedTargetMin <= 1 || wordBudgetUsed + chWords >= desiredWords - 60) break;
+    }
+    if (chunkSents.length) {
+      const chText = chunkSents.join(" ");
+      wordBudgetUsed += chWords;
+      chapters.push({
+        chapterIndex: chapters.length,
+        title: heading.slice(0, 38),
+        role: "chapter",
+        isAnswer: false,
+        isClosing: false,
+        narration: chText,
+        beats: splitBeatsForChapter(chText, topic, `${topic} ${heading}`),
+      });
+    }
+  }
+
+  // Climax chapter (most surprising unused facts, bounded by remaining word budget)
+  const sortedEnd = [...endPool].sort((a, b) => scoreFactSurprise(b.text) - scoreFactSurprise(a.text));
+  const remainingBudget = Math.max(40, desiredWords - wordBudgetUsed - 20);
+  const climaxBudget = clampedTargetMin <= 1 ? 25 : Math.max(35, Math.floor(remainingBudget * 0.5));
+  const answerBudget = clampedTargetMin <= 1 ? 25 : Math.max(35, remainingBudget - climaxBudget);
+
+  const climaxSents = [];
+  let climaxWords = 0;
+  let endIdx = 0;
+  while (endIdx < sortedEnd.length && (climaxWords < climaxBudget || climaxSents.length === 0)) {
+    const t = sortedEnd[endIdx].text;
+    climaxSents.push(t);
+    climaxWords += t.split(/\s+/).length;
+    endIdx++;
+    if (clampedTargetMin <= 1) break;
+  }
+  if (climaxSents.length) {
+    const climaxText = `Here is the turning point. ${climaxSents.join(" ")}`;
+    chapters.push({
+      chapterIndex: chapters.length,
+      title: "The Turning Point",
+      role: "climax",
+      isAnswer: false,
+      isClosing: false,
+      narration: climaxText,
+      beats: splitBeatsForChapter(climaxText, topic, topic),
+    });
+  }
+
+  // Answer + Closing chapter (explicitly marked isAnswer: true so Promo Shorts NEVER leak it — Revision 6)
+  const answerSents = [];
+  let answerWords = 0;
+  while (endIdx < sortedEnd.length && (answerWords < answerBudget || answerSents.length === 0)) {
+    const t = sortedEnd[endIdx].text;
+    answerSents.push(t);
+    answerWords += t.split(/\s+/).length;
+    endIdx++;
+    if (clampedTargetMin <= 1) break;
+  }
+  const answerCore = answerSents.length
+    ? answerSents.join(" ")
+    : `Together, those verified properties explain why ${topic} behaves so differently from what most people expect.`;
+  const closingQuestion = `Which part of ${topic}'s story surprised you the most? Share your thoughts in the comments.`;
+  const answerText = `So here is the real answer. ${answerCore} ${closingQuestion}`;
+  chapters.push({
+    chapterIndex: chapters.length,
+    title: "The Answer",
+    role: "answer_closing",
+    isAnswer: true,
+    isClosing: true,
+    narration: answerText,
+    beats: splitBeatsForChapter(answerText, topic, topic),
+  });
+
+  const fullNarration = chapters.map((ch) => ch.narration).join(" ");
+  return {
+    hook,
+    mainQuestion,
+    closingQuestion,
+    narration: fullNarration,
+    wordCount: fullNarration.split(/\s+/).filter(Boolean).length,
+    targetMinutes: clampedTargetMin,
+    shortfallWarning,
+    chapters,
+    method: "grounded_long_chapters",
+  };
+}
+
+/**
+ * Fetches verified landscape-prioritized visuals for Long Video beats, preserving sourceUrl & license metadata.
+ */
+export async function buildLongSceneVisuals(niche, topic, beats, targetWidth = 1280) {
+  const tasks = [
+    fetchWikipediaCandidates(topic, 28),
+    fetchTopicCommonsCategoryCandidates(topic, 28),
+    fetchVerifiedPersonPortraits(beats, topic),
+  ];
+  const results = await Promise.allSettled(tasks);
+  const pool = new Map();
+  for (const res of results) {
+    if (res.status === "fulfilled") {
+      for (const cand of res.value) {
+        if (!pool.has(cand.imgUrl)) pool.set(cand.imgUrl, cand);
+      }
+    }
+  }
+
+  const allCandidates = [...pool.values()];
+  const usedUrls = new Set();
+  const verifiedMeta = [];
+  const descriptors = [];
+
+  for (let i = 0; i < beats.length; i++) {
+    const sc = beats[i];
+    const scored = allCandidates
+      .filter((c) => !usedUrls.has(c.imgUrl))
+      .map((c) => ({ score: scoreImageRelevance(c, sc.caption, sc.visualQuery, topic, true), cand: c }))
+      .filter((item) => item.score >= 1.2)
+      .sort((a, b) => b.score - a.score);
+
+    let chosen = null;
+    for (const item of scored.slice(0, 3)) {
+      const bmp = await loadImageBitmapFromUrl(item.cand.imgUrl, targetWidth);
+      if (bmp) {
+        const w = bmp.width;
+        const h = bmp.height;
+        bmp.close(); // Release immediately; chapter encoder loads per chapter to save RAM!
+        usedUrls.add(item.cand.imgUrl);
+        chosen = {
+          imgUrl: item.cand.imgUrl,
+          licenseInfo: item.cand.licenseInfo || "WIKIPEDIA-FREE-MEDIA",
+          sourceAttribution: item.cand.attribution || "Wikimedia / Wikipedia",
+          relevanceScore: item.score,
+          matchedDescription: (item.cand.imageDescription || item.cand.objectName || "").slice(0, 160),
+          width: w,
+          height: h,
+          reused: false,
+        };
+        verifiedMeta.push(chosen);
+        break;
+      }
+    }
+
+    if (!chosen && verifiedMeta.length > 0) {
+      const prev = verifiedMeta[i % verifiedMeta.length];
+      chosen = { ...prev, reused: true };
+    }
+
+    descriptors.push({
+      beatIndex: i,
+      caption: sc.caption,
+      panMode: i % 4,
+      ...(chosen || {
+        imgUrl: "",
+        licenseInfo: "NONE",
+        sourceAttribution: "None",
+        relevanceScore: 0,
+        matchedDescription: "",
+        width: targetWidth,
+        height: Math.round((targetWidth * 9) / 16),
+        reused: false,
+      }),
+    });
+  }
+
+  return descriptors;
+}
+
+function drawLongSceneFrame(ctx, W, H, asset, niche, topic, chapterTitle, localTime, segDuration, activeCue, elapsed, chapterElapsed, hookText = "") {
+  const s = W / 1280;
+  const palette = NICHE_PALETTES[niche] || NICHE_PALETTES["Amazing Knowledge"];
+  const [topRgb, botRgb] = palette;
+
+  ctx.fillStyle = "#09090b";
+  ctx.fillRect(0, 0, W, H);
+
+  if (asset?.bitmap) {
+    const bmp = asset.bitmap;
+    const srcRatio = bmp.width / Math.max(1, bmp.height);
+    const dstRatio = W / H;
+    const progress = Math.min(1, Math.max(0, localTime / Math.max(0.5, segDuration)));
+    const mode = Number(asset.panMode ?? 0);
+
+    if (srcRatio >= 1.1) {
+      // Dedicated 16:9 landscape Ken Burns
+      const zoomScale = 1.08;
+      let drawW, drawH;
+      if (srcRatio > dstRatio) {
+        drawH = H * zoomScale;
+        drawW = drawH * srcRatio;
+      } else {
+        drawW = W * zoomScale;
+        drawH = drawW / Math.max(0.1, srcRatio);
+      }
+      const panX = mode % 2 === 0 ? -progress * (drawW - W) : -(1 - progress) * (drawW - W);
+      const panY = mode < 2 ? -progress * (drawH - H) : -(1 - progress) * (drawH - H);
+      ctx.drawImage(bmp, panX, panY, drawW, drawH);
+    } else {
+      // Portrait/square source inside 16:9: soft darkened ambient fill (no per-frame CPU blur) + crisp centered framed image
+      ctx.save();
+      ctx.globalAlpha = 0.20;
+      const bgH = W / Math.max(0.1, srcRatio);
+      ctx.drawImage(bmp, 0, -(bgH - H) / 2, W, bgH);
+      ctx.restore();
+      ctx.fillStyle = "rgba(9, 9, 11, 0.52)";
+      ctx.fillRect(0, 0, W, H);
+
+      const frameH = H * 0.84;
+      const frameW = frameH * srcRatio;
+      const scale = 1.0 + 0.03 * progress;
+      const fw = frameW * scale;
+      const fh = frameH * scale;
+      const fx = (W - fw) / 2;
+      const fy = (H - fh) / 2 - 14 * s;
+      ctx.drawImage(bmp, fx, fy, fw, fh);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+      ctx.lineWidth = Math.max(2, Math.round(3 * s));
+      ctx.strokeRect(fx, fy, fw, fh);
+    }
+  } else {
+    const grad = ctx.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, `rgb(${topRgb[0]},${topRgb[1]},${topRgb[2]})`);
+    grad.addColorStop(1, `rgb(${botRgb[0]},${botRgb[1]},${botRgb[2]})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // Bottom legibility gradient for 16:9 captions
+  const botVig = ctx.createLinearGradient(0, H * 0.62, 0, H);
+  botVig.addColorStop(0, "rgba(6, 10, 18, 0)");
+  botVig.addColorStop(1, "rgba(6, 10, 18, 0.88)");
+  ctx.fillStyle = botVig;
+  ctx.fillRect(0, H * 0.62, W, H * 0.38);
+
+  // Chapter title badge in top-left for first 3.5s of each chapter
+  if (chapterElapsed <= 3.5 && chapterTitle) {
+    ctx.save();
+    const label = `${chapterTitle}`.toUpperCase().slice(0, 40);
+    ctx.font = `700 ${Math.round(24 * s)}px "Poppins", sans-serif`;
+    const padX = Math.round(18 * s);
+    const boxW = Math.min(W * 0.65, ctx.measureText(label).width + padX * 2);
+    const boxH = Math.round(44 * s);
+    ctx.fillStyle = "rgba(9, 9, 11, 0.82)";
+    ctx.fillRect(36 * s, 32 * s, boxW, boxH);
+    ctx.strokeStyle = "#d5ff40";
+    ctx.lineWidth = Math.max(2, Math.round(3 * s));
+    ctx.strokeRect(36 * s, 32 * s, boxW, boxH);
+    ctx.fillStyle = "#d5ff40";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, 36 * s + padX, 32 * s + boxH / 2);
+    ctx.restore();
+  }
+
+  // Hook headline on opening 3.2s
+  if (elapsed <= 3.2 && hookText) {
+    ctx.save();
+    const maxW = W * 0.78;
+    let fSize = Math.round(46 * s);
+    ctx.font = `800 ${fSize}px "Poppins", sans-serif`;
+    const words = String(hookText).trim().toUpperCase().split(/\s+/);
+    const lines = [];
+    let cur = "";
+    for (const w of words) {
+      const test = cur ? `${cur} ${w}` : w;
+      if (cur && ctx.measureText(test).width > maxW) {
+        lines.push(cur);
+        cur = w;
+      } else cur = test;
+    }
+    if (cur) lines.push(cur);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = Math.max(5, Math.round(10 * s));
+    ctx.strokeStyle = "#000000";
+    const lh = fSize * 1.2;
+    const baseY = H * 0.48 - ((lines.length - 1) * lh) / 2;
+    lines.forEach((ln, li) => {
+      const y = baseY + li * lh;
+      ctx.strokeText(ln, W / 2, y);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(ln, W / 2, y);
+    });
+    ctx.restore();
+  }
+
+  // 16:9 Karaoke Subtitle at bottom safe zone
+  if (elapsed > 3.2 && activeCue && activeCue.words.length) {
+    ctx.save();
+    let subSize = Math.round(42 * s);
+    let gap = Math.round(12 * s);
+    const maxLineW = W * 0.84;
+    const upperWords = activeCue.words.map((w) => w.text.toUpperCase());
+    ctx.font = `800 ${subSize}px "Poppins", sans-serif`;
+    while (
+      upperWords.reduce((a, t) => a + ctx.measureText(t).width, 0) + gap * Math.max(0, upperWords.length - 1) > maxLineW &&
+      subSize > Math.round(28 * s)
+    ) {
+      subSize -= 2;
+      gap = Math.max(8, Math.round(subSize * 0.28));
+      ctx.font = `800 ${subSize}px "Poppins", sans-serif`;
+    }
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = Math.max(4, Math.round(9 * s));
+    ctx.strokeStyle = "#000000";
+
+    const totalW = upperWords.reduce((a, t) => a + ctx.measureText(t).width, 0) + gap * Math.max(0, upperWords.length - 1);
+    let x = Math.max(40 * s, (W - totalW) / 2);
+    const y = H * 0.86;
+    for (let wi = 0; wi < activeCue.words.length; wi++) {
+      const spoken = elapsed >= activeCue.words[wi].start;
+      ctx.strokeText(upperWords[wi], x, y);
+      ctx.fillStyle = spoken ? "#d5ff40" : "#ffffff";
+      ctx.fillText(upperWords[wi], x, y);
+      x += ctx.measureText(upperWords[wi]).width + gap;
+    }
+    ctx.restore();
+  }
+}
+
+async function mixChapterOfflineAudio(voiceData, mood) {
+  const sampleRate = 48000;
+  const totalSamples = Math.max(sampleRate, Math.ceil(voiceData.totalDuration * sampleRate));
+  const offCtx = new OfflineAudioContext(2, totalSamples, sampleRate);
+
+  const hp = offCtx.createBiquadFilter();
+  hp.type = "highpass";
+  hp.frequency.value = 85;
+  const warmth = offCtx.createBiquadFilter();
+  warmth.type = "peaking";
+  warmth.frequency.value = 220;
+  warmth.Q.value = 0.8;
+  warmth.gain.value = 2.0;
+  const lp = offCtx.createBiquadFilter();
+  lp.type = "lowpass";
+  lp.frequency.value = 6800;
+  const comp = offCtx.createDynamicsCompressor();
+  comp.threshold.value = -18;
+  comp.knee.value = 12;
+  comp.ratio.value = 3.5;
+  const vGain = offCtx.createGain();
+  vGain.gain.value = 0.88;
+
+  hp.connect(warmth);
+  warmth.connect(lp);
+  lp.connect(comp);
+  comp.connect(vGain);
+  vGain.connect(offCtx.destination);
+
+  for (const beat of voiceData.beatBuffers) {
+    if (beat.buffer) {
+      const src = offCtx.createBufferSource();
+      src.buffer = beat.buffer;
+      src.connect(hp);
+      src.start(beat.start);
+    }
+  }
+
+  scheduleProceduralBgm(offCtx, offCtx.destination, voiceData.totalDuration, mood);
+  return await offCtx.startRendering();
+}
+
+/**
+ * Encodes ONE chapter via WebCodecs (VideoEncoder + AudioEncoder) into transferable packets
+ * for IndexedDB persistence & single-pass Mediabunny muxing.
+ */
+export async function encodeLongChapterWebCodecs({
+  chapter,
+  chapterAssets,
+  voiceId,
+  niche,
+  topic,
+  mood,
+  width = 1280,
+  height = 720,
+  fps = 24,
+  chapterStartOffsetSec = 0,
+  hookText = "",
+  audioCtx,
+  shouldAbort = null,
+  onProgress = null,
+  onWarning = null,
+}) {
+  if (!isWebCodecsSupported()) {
+    throw new Error("WebCodecs is not supported in this browser.");
+  }
+
+  // Synthesize speech for this chapter ONLY (minTotalDuration=0 so chapters have zero padding)
+  const voiceData = await synthesizeVoicesForScenes(chapter.beats, voiceId, audioCtx, null, onWarning, 0);
+  // Adjust totalDuration to exact sum of beats for seamless chapter stitching (do NOT pad each chapter to 30s!)
+  const exactDur = Math.max(2.5, Number(voiceData.sceneDurations.reduce((a, b) => a + b, 0).toFixed(2)));
+  voiceData.totalDuration = exactDur;
+  voiceData.cues = groupSubtitles(
+    voiceData.cues.flatMap((c) => c.words),
+    4
+  );
+
+  // Load ImageBitmaps ONLY for this chapter's beats, then close them in finally{}
+  const loadedAssets = [];
+  const bmpCache = new Map();
+  try {
+    for (const desc of chapterAssets) {
+      let bmp = null;
+      if (desc.imgUrl) {
+        if (bmpCache.has(desc.imgUrl)) {
+          bmp = bmpCache.get(desc.imgUrl);
+        } else {
+          bmp = await loadImageBitmapFromUrl(desc.imgUrl, width);
+          if (bmp) bmpCache.set(desc.imgUrl, bmp);
+        }
+      }
+      loadedAssets.push({ ...desc, bitmap: bmp });
+    }
+
+    const mixedAudio = await mixChapterOfflineAudio(voiceData, mood);
+    const sampleRate = mixedAudio.sampleRate;
+    const ch0 = mixedAudio.getChannelData(0);
+    const ch1 = mixedAudio.numberOfChannels > 1 ? mixedAudio.getChannelData(1) : ch0;
+
+    // Determine supported WebCodecs video & audio configs
+    const mb = await getMediabunnyModule();
+    const videoCodec = (await mb.getFirstEncodableVideoCodec(["avc", "vp9", "vp8"], { width, height })) || "avc";
+    const audioCodec = (await mb.getFirstEncodableAudioCodec(["aac", "opus"], { numberOfChannels: 2, sampleRate })) || "opus";
+
+    const webCodecsVideoMap = { avc: "avc1.42E01F", vp9: "vp09.00.10.08", vp8: "vp8" };
+    const webCodecsAudioMap = { aac: "mp4a.40.2", opus: "opus" };
+    const vCodecStr = webCodecsVideoMap[videoCodec] || "avc1.42E01F";
+    const aCodecStr = webCodecsAudioMap[audioCodec] || "opus";
+
+    const videoPackets = [];
+    let videoDecoderConfig = null;
+    const videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        const buf = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(buf);
+        if (meta?.decoderConfig && !videoDecoderConfig) videoDecoderConfig = meta.decoderConfig;
+        videoPackets.push({
+          data: buf.buffer,
+          type: chunk.type,
+          timestampSec: chunk.timestamp / 1_000_000,
+          durationSec: (chunk.duration || Math.round(1_000_000 / fps)) / 1_000_000,
+        });
+      },
+      error: (err) => {
+        throw err;
+      },
+    });
+    videoEncoder.configure({
+      codec: vCodecStr,
+      width,
+      height,
+      bitrate: width >= 1920 ? 4_500_000 : 2_400_000,
+      framerate: fps,
+    });
+
+    const audioPackets = [];
+    let audioDecoderConfig = null;
+    const audioEncoder = new AudioEncoder({
+      output: (chunk, meta) => {
+        const buf = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(buf);
+        if (meta?.decoderConfig && !audioDecoderConfig) audioDecoderConfig = meta.decoderConfig;
+        audioPackets.push({
+          data: buf.buffer,
+          type: chunk.type,
+          timestampSec: chunk.timestamp / 1_000_000,
+          durationSec: (chunk.duration || 20_000) / 1_000_000,
+        });
+      },
+      error: (err) => {
+        throw err;
+      },
+    });
+    audioEncoder.configure({
+      codec: aCodecStr,
+      sampleRate,
+      numberOfChannels: 2,
+      bitrate: 128_000,
+    });
+
+    // Encode audio in 2048-sample chunks
+    const blockSamples = 2048;
+    for (let offset = 0; offset < mixedAudio.length; offset += blockSamples) {
+      if (shouldAbort && shouldAbort()) throw new Error("Chapter paused or stopped");
+      const count = Math.min(blockSamples, mixedAudio.length - offset);
+      const planar = new Float32Array(count * 2);
+      planar.set(ch0.subarray(offset, offset + count), 0);
+      planar.set(ch1.subarray(offset, offset + count), count);
+      const audioData = new AudioData({
+        format: "f32-planar",
+        sampleRate,
+        numberOfFrames: count,
+        numberOfChannels: 2,
+        timestamp: Math.round((offset / sampleRate) * 1_000_000),
+        data: planar,
+      });
+      audioEncoder.encode(audioData);
+      audioData.close();
+    }
+
+    // Encode video frames at exact 1/fps cadence
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d", { alpha: false });
+
+    const sceneEnds = [];
+    let acc = 0;
+    for (const d of voiceData.sceneDurations) {
+      acc += d;
+      sceneEnds.push(acc);
+    }
+
+    const totalFrames = Math.max(1, Math.round(exactDur * fps));
+    const frameDurUs = Math.round(1_000_000 / fps);
+
+    for (let f = 0; f < totalFrames; f++) {
+      if (shouldAbort && shouldAbort()) throw new Error("Chapter paused or stopped");
+      const localElapsed = f / fps;
+      let sIdx = sceneEnds.findIndex((endT) => localElapsed < endT);
+      if (sIdx === -1) sIdx = loadedAssets.length - 1;
+      const sceneStart = sIdx === 0 ? 0 : sceneEnds[sIdx - 1];
+      const localTime = Math.max(0, localElapsed - sceneStart);
+      const segDur = voiceData.sceneDurations[sIdx] || 4.0;
+      const activeCue = voiceData.cues.find((c) => localElapsed >= c.start && localElapsed <= c.end) || null;
+
+      drawLongSceneFrame(
+        ctx,
+        width,
+        height,
+        loadedAssets[sIdx],
+        niche,
+        topic,
+        chapter.title,
+        localTime,
+        segDur,
+        activeCue,
+        chapterStartOffsetSec + localElapsed,
+        localElapsed,
+        hookText
+      );
+
+      const frame = new VideoFrame(canvas, { timestamp: f * frameDurUs, duration: frameDurUs });
+      videoEncoder.encode(frame, { keyFrame: f % (fps * 2) === 0 });
+      frame.close();
+
+      if (videoEncoder.encodeQueueSize > 8) {
+        await new Promise((r) => setTimeout(r, 12));
+      }
+      if (onProgress && f % fps === 0) {
+        onProgress(Math.min(99, Math.round((f / totalFrames) * 100)));
+      }
+    }
+
+    await videoEncoder.flush();
+    await audioEncoder.flush();
+    videoEncoder.close();
+    audioEncoder.close();
+
+    return {
+      chapterIndex: chapter.chapterIndex,
+      title: chapter.title,
+      durationSec: exactDur,
+      neuralActive: voiceData.neuralActive,
+      cuesCount: voiceData.cues.length,
+      videoCodec,
+      audioCodec,
+      videoDecoderConfig,
+      audioDecoderConfig,
+      videoPackets,
+      audioPackets,
+    };
+  } finally {
+    for (const bmp of bmpCache.values()) {
+      try { bmp.close(); } catch {}
+    }
+  }
+}
+
+/**
+ * Muxes all chapter WebCodecs packets ONCE with sequential timestamps via Mediabunny (Revision 1).
+ */
+export async function muxLongChaptersMediabunny(chapterRecords, onProgress = null) {
+  if (!chapterRecords.length) throw new Error("No chapters to mux.");
+  const mb = await getMediabunnyModule();
+  const first = chapterRecords[0];
+  const useWebM = first.videoCodec === "vp8" || first.videoCodec === "vp9";
+  const format = useWebM
+    ? new mb.WebMOutputFormat()
+    : new mb.Mp4OutputFormat({ fastStart: "in-memory" });
+  const target = new mb.BufferTarget();
+  const output = new mb.Output({ format, target });
+
+  const videoSource = new mb.EncodedVideoPacketSource(first.videoCodec);
+  const audioSource = new mb.EncodedAudioPacketSource(first.audioCodec);
+  output.addVideoTrack(videoSource);
+  output.addAudioTrack(audioSource);
+
+  await output.start();
+
+  let offsetSec = 0;
+  let sentVideoMeta = false;
+  let sentAudioMeta = false;
+  const totalChapters = chapterRecords.length;
+
+  for (let ci = 0; ci < totalChapters; ci++) {
+    const ch = chapterRecords[ci];
+    for (const vp of ch.videoPackets) {
+      const pkt = new mb.EncodedPacket(
+        new Uint8Array(vp.data),
+        vp.type,
+        vp.timestampSec + offsetSec,
+        vp.durationSec
+      );
+      if (!sentVideoMeta && ch.videoDecoderConfig) {
+        await videoSource.add(pkt, { decoderConfig: ch.videoDecoderConfig });
+        sentVideoMeta = true;
+      } else {
+        await videoSource.add(pkt);
+      }
+    }
+
+    for (const ap of ch.audioPackets) {
+      const pkt = new mb.EncodedPacket(
+        new Uint8Array(ap.data),
+        ap.type,
+        ap.timestampSec + offsetSec,
+        ap.durationSec
+      );
+      if (!sentAudioMeta && ch.audioDecoderConfig) {
+        await audioSource.add(pkt, { decoderConfig: ch.audioDecoderConfig });
+        sentAudioMeta = true;
+      } else {
+        await audioSource.add(pkt);
+      }
+    }
+
+    offsetSec += ch.durationSec;
+    if (onProgress) onProgress(Math.round(((ci + 1) / totalChapters) * 100));
+  }
+
+  await output.finalize();
+  const mimeType = useWebM ? "video/webm" : "video/mp4";
+  const blob = new Blob([target.buffer], { type: mimeType });
+  return {
+    blob,
+    mimeType,
+    duration: Number(offsetSec.toFixed(2)),
+    muxer: "mediabunny-webcodecs",
+  };
+}
+
+/**
+ * Fallback single-pass MediaRecorder renderer if browser lacks WebCodecs.
+ */
+export async function renderLongFallbackMediaRecorder({
+  longScript,
+  allAssets,
+  voiceId,
+  niche,
+  topic,
+  mood,
+  width = 1280,
+  height = 720,
+  fps = 24,
+  audioCtx,
+  shouldStop = null,
+  onProgress = null,
+  onWarning = null,
+}) {
+  const allBeats = longScript.chapters.flatMap((ch) =>
+    ch.beats.map((b) => ({ ...b, chapterTitle: ch.title }))
+  );
+  const voiceData = await synthesizeVoicesForScenes(allBeats, voiceId, audioCtx, null, onWarning);
+  const exactDur = Math.min(480, Math.max(2.5, Number(voiceData.sceneDurations.reduce((a, b) => a + b, 0).toFixed(2))));
+  voiceData.totalDuration = exactDur;
+
+  const bmpCache = new Map();
+  const loadedAssets = [];
+  try {
+    for (const desc of allAssets) {
+      let bmp = null;
+      if (desc.imgUrl) {
+        if (bmpCache.has(desc.imgUrl)) bmp = bmpCache.get(desc.imgUrl);
+        else {
+          bmp = await loadImageBitmapFromUrl(desc.imgUrl, width);
+          if (bmp) bmpCache.set(desc.imgUrl, bmp);
+        }
+      }
+      loadedAssets.push({ ...desc, bitmap: bmp });
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+
+    const dest = audioCtx.createMediaStreamDestination();
+    const vGain = audioCtx.createGain();
+    vGain.gain.value = 0.88;
+    vGain.connect(dest);
+    const startCtxTime = audioCtx.currentTime + 0.12;
+    for (const beat of voiceData.beatBuffers) {
+      if (beat.buffer) {
+        const src = audioCtx.createBufferSource();
+        src.buffer = beat.buffer;
+        src.connect(vGain);
+        src.start(startCtxTime + beat.start);
+      }
+    }
+    scheduleProceduralBgm(audioCtx, dest, exactDur, mood);
+
+    const stream = new MediaStream([...canvas.captureStream(fps).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+    const mime = ["video/mp4", "video/webm;codecs=vp9,opus", "video/webm"].find((m) => MediaRecorder.isTypeSupported(m)) || "";
+    const recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 2_400_000 } : undefined);
+    const chunks = [];
+    recorder.ondataavailable = (ev) => { if (ev.data?.size) chunks.push(ev.data); };
+
+    const sceneEnds = [];
+    let acc = 0;
+    for (const d of voiceData.sceneDurations) { acc += d; sceneEnds.push(acc); }
+
+    return await new Promise((resolve, reject) => {
+      let aborted = false;
+      recorder.onerror = (e) => reject(e?.error || new Error("MediaRecorder fallback failed"));
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (aborted) return reject(new Error("Stopped by operator"));
+        const outType = mime.includes("mp4") ? "video/mp4" : "video/webm";
+        resolve({
+          blob: new Blob(chunks, { type: outType }),
+          mimeType: outType,
+          duration: exactDur,
+          muxer: "mediarecorder-fallback",
+          limitationNote: "WebCodecs unavailable: rendered in single pass via MediaRecorder (no cross-refresh chapter resume).",
+        });
+      };
+      recorder.start(500);
+      const timer = setInterval(() => {
+        if (shouldStop && shouldStop()) {
+          aborted = true; clearInterval(timer);
+          if (recorder.state !== "inactive") recorder.stop();
+          return;
+        }
+        const elapsed = Math.max(0, audioCtx.currentTime - startCtxTime);
+        let sIdx = sceneEnds.findIndex((endT) => elapsed < endT);
+        if (sIdx === -1) sIdx = loadedAssets.length - 1;
+        const sceneStart = sIdx === 0 ? 0 : sceneEnds[sIdx - 1];
+        const activeCue = voiceData.cues.find((c) => elapsed >= c.start && elapsed <= c.end) || null;
+        drawLongSceneFrame(
+          ctx, width, height, loadedAssets[sIdx], niche, topic,
+          allBeats[sIdx]?.chapterTitle || topic, Math.max(0, elapsed - sceneStart),
+          voiceData.sceneDurations[sIdx] || 5, activeCue, elapsed, elapsed, longScript.hook
+        );
+        if (onProgress) onProgress(Math.min(99, Math.round((elapsed / exactDur) * 100)));
+        if (elapsed >= exactDur) {
+          clearInterval(timer);
+          if (onProgress) onProgress(100);
+          if (recorder.state !== "inactive") recorder.stop();
+        }
+      }, Math.round(1000 / fps));
+    });
+  } finally {
+    for (const bmp of bmpCache.values()) { try { bmp.close(); } catch {} }
+  }
+}
+
+/**
+ * Extracts 3 non-spoiler promotional vertical Shorts (30-45s) from the Long script.
+ * Revision 6: Strictly excludes any chapter marked isAnswer or isClosing so the answer is NEVER leaked.
+ */
+export function buildPromoShortsFromLongScript(longScript, topic) {
+  const safeChapters = (longScript.chapters || []).filter((ch) => !ch.isAnswer && !ch.isClosing);
+  const safeSents = [];
+  for (const ch of safeChapters) {
+    for (const s of splitSentences(ch.narration)) {
+      if (s === longScript.hook || s === longScript.mainQuestion) continue;
+      if (!safeSents.includes(s)) safeSents.push(s);
+    }
+  }
+  const cta = "Watch the full video.";
+  const mid1 = safeChapters[1]?.narration || safeSents.slice(2, 5).join(" ");
+  const climaxCh = safeChapters.find((ch) => ch.role === "climax") || safeChapters[safeChapters.length - 1];
+  const unexpected = climaxCh?.narration || safeSents.slice(-3).join(" ");
+
+  const buildClip = (angle, hook, body) => {
+    const bodySents = splitSentences(body).filter((s) => s.length >= 16);
+    const chosen = [];
+    let wCount = hook.split(/\s+/).length + cta.split(/\s+/).length;
+    for (const s of bodySents) {
+      const sw = s.split(/\s+/).length;
+      if (chosen.length >= 1 && wCount + sw > 85) break;
+      chosen.push(s);
+      wCount += sw;
+      if (wCount >= 68) break;
+    }
+    const cleanBody = chosen.length
+      ? chosen.join(" ")
+      : `${String(body || "").trim().replace(/[.!?]+$/, "")}.`;
+    const narration = `${hook} ${cleanBody} ${cta}`.replace(/\s+/g, " ").trim();
+    return {
+      angle,
+      hook,
+      narration,
+      ending: cta,
+      scenes: buildScenesFromNarration(topic, narration, [topic], 8),
+    };
+  };
+
+  return [
+    buildClip("Surprising Moment", longScript.hook, mid1),
+    buildClip("Unanswered Question", longScript.mainQuestion, safeSents.slice(1, 5).join(" ")),
+    buildClip("Unexpected Fact", `${topic} hides an unexpected twist.`, unexpected),
+  ];
+}
+
+/**
+ * Separate Long Video QC (16:9, <= 480s, shortfallWarning does NOT fail QC — Revision 5).
+ */
+export function runLongQualityControl(longJob, renderResult, width, height, totalBeats, totalCues, realPhotosCount) {
+  const ratioOk = Math.abs(width / Math.max(1, height) - 16 / 9) < 0.05;
+  const durOk = renderResult.duration > 0 && renderResult.duration <= 480;
+  const sizeOk = renderResult.blob.size >= 150_000;
+  const cuesOk = totalCues >= Math.max(4, Math.floor(totalBeats * 0.5));
+  const photosOk = realPhotosCount >= 1;
+
+  const targetSec = Math.max(1, Number(longJob.targetMinutes || 4) * 60);
+  const minRequiredSec = targetSec * 0.80;
+  const underTarget80 = renderResult.duration < minRequiredSec;
+
+  const reasons = [];
+  if (!ratioOk) reasons.push(`Aspect ratio ${width}x${height} is not 16:9`);
+  if (!durOk) reasons.push(`Duration ${renderResult.duration}s exceeds 8:00 (480s) limit`);
+  if (!sizeOk) reasons.push("Rendered Long Video file too small");
+  if (!cuesOk) reasons.push("Caption cues out of sync or missing");
+  if (!photosOk) reasons.push("No verified Wikimedia photos matched");
+
+  const warnings = [];
+  const sw = longJob.shortfallWarning || longJob.script?.shortfallWarning;
+  if (sw) warnings.push(sw);
+  if (underTarget80) {
+    warnings.push(`Duration ${renderResult.duration}s is below 80% of ${longJob.targetMinutes}m target (${minRequiredSec.toFixed(0)}s). Status: Perlu ditinjau.`);
+  }
+
+  const passed = reasons.length === 0 && !underTarget80;
+  const needsReview = reasons.length === 0 && underTarget80;
+
+  return {
+    passed,
+    needsReview,
+    statusLabel: passed ? "PASS" : needsReview ? "Perlu ditinjau" : "FAIL",
+    ratio: `${width}x${height}`,
+    durationSeconds: Number(renderResult.duration.toFixed(2)),
+    sizeBytes: renderResult.blob.size,
+    realPhotosCount,
+    warnings,
+    reasons,
+  };
+}
+
+/**
+ * Separate Promo Short QC (9:16, 25-48s, ends with "Watch the full video", never leaks answer).
+ */
+export function runPromoShortQualityControl(promoScript, assets, renderResult, answerText = "") {
+  const realPhotos = assets.filter((a) => a.bitmap !== null).length;
+  const durOk = renderResult.duration >= 25 && renderResult.duration <= 48;
+  const hasCta = /watch the full video/i.test(promoScript.narration || "");
+  const answerLeak = answerText && answerText.length > 35 && promoScript.narration.includes(answerText.slice(0, 35));
+  const reasons = [];
+  if (!durOk) reasons.push(`Promo duration ${renderResult.duration}s outside 25-48s`);
+  if (!hasCta) reasons.push('Missing "Watch the full video" ending');
+  if (answerLeak) reasons.push("Promo Short leaked the answer");
+  if (realPhotos < 1) reasons.push("No verified photos in Promo Short");
+  return {
+    passed: reasons.length === 0,
+    durationSeconds: Number(renderResult.duration.toFixed(2)),
+    sizeBytes: renderResult.blob.size,
+    reasons,
+  };
+}
+
+/**
+ * Long SEO: YouTube description strictly <= 5,000 chars (Revision 3).
+ * Trims number of unique image credits if needed, never stripping required license attribution text.
+ */
+export function generateLongSEO(niche, topic, sourceUrl, longScript, assets = [], relatedSources = []) {
+  const title = `${topic}: The Full Story Explained`.slice(0, 100);
+  const nicheTag = `#${niche.replace(/[^A-Za-z0-9]/g, "")}`;
+  const hashtags = [nicheTag, "#Science", "#History", "#CuriousByte"];
+  const tags = [niche, topic, "documentary", "deep dive", "facts"];
+
+  const chapterLines = (longScript.chapters || []).map((ch, idx) => `${idx + 1}. ${ch.title}`).join("\n");
+  const relatedLines = (relatedSources || []).length
+    ? `\nRelated References:\n${relatedSources.map((r) => `- ${r.title}: ${r.url}`).join("\n")}`
+    : "";
+  const baseHeader = `${longScript.hook}\n\n${longScript.mainQuestion}\n\nChapters:\n${chapterLines}\n\nVerified Source: ${sourceUrl}${relatedLines}`;
+  const footer = `\n\n${hashtags.join(" ")}`;
+
+  const uniqueCredits = [];
+  const seen = new Set();
+  for (const a of assets || []) {
+    if (!a?.imgUrl || seen.has(a.imgUrl)) continue;
+    seen.add(a.imgUrl);
+    const lic = String(a.licenseInfo || "").trim();
+    const attr = String(a.sourceAttribution || "").trim();
+    if (/cc-by|cc by/i.test(lic) && attr) {
+      uniqueCredits.push(`- ${attr} (${lic}) — ${a.imgUrl}`);
+    } else if (lic && lic !== "NONE") {
+      uniqueCredits.push(`- ${attr || "Wikimedia"} (${lic})`);
+    }
+  }
+
+  let creditsSection = "";
+  const maxLen = 5000;
+  for (const line of uniqueCredits) {
+    const candidateHeader = creditsSection ? `${creditsSection}\n${line}` : `\n\nImage Credits:\n${line}`;
+    if (baseHeader.length + candidateHeader.length + footer.length <= maxLen) {
+      creditsSection = candidateHeader;
+    } else {
+      break; // Reduce number of unique images rather than stripping required license attribution
+    }
+  }
+
+  const description = `${baseHeader}${creditsSection}${footer}`.slice(0, maxLen);
+  return { title, description, hashtags, tags };
 }

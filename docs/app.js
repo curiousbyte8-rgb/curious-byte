@@ -1,19 +1,30 @@
 import {
   AGENT_DEFINITIONS,
+  buildLongSceneVisuals,
+  buildPromoShortsFromLongScript,
   buildSceneVisuals,
   buildStrategy,
   checkFacts,
+  encodeLongChapterWebCodecs,
+  generateLongScript,
+  generateLongSEO,
   generateScript,
   generateSEO,
+  isWebCodecsSupported,
+  muxLongChaptersMediabunny,
   preloadPiperVoice,
+  renderLongFallbackMediaRecorder,
   renderVerticalShort,
+  researchLongTopic,
   researchTopic,
+  runLongQualityControl,
+  runPromoShortQualityControl,
   runQualityControl,
   synthesizeVoicesForScenes,
-} from "./engine.js?v=12";
+} from "./engine.js?v=22";
 
 const DB_NAME = "CuriousByteStudioDB";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORAGE_KEY_SETTINGS = "cb_web_settings_v1";
 const STORAGE_KEY_AUTH = "cb_web_yt_auth_v1";
 
@@ -40,12 +51,15 @@ const state = {
   })),
   logs: [],
   jobs: [],
+  longJobs: [],
+  longQueue: [],
   reports: [],
   settings: loadSettings(),
   ytToken: null,
   ytTokenExpiresAt: 0,
   ytChannel: null,
   previewJobId: null,
+  previewLongTarget: null,
   previewObjectUrl: null,
   sharedAudioCtx: null,
 };
@@ -71,6 +85,9 @@ function openDB() {
       if (!db.objectStoreNames.contains("jobs")) db.createObjectStore("jobs", { keyPath: "id" });
       if (!db.objectStoreNames.contains("videos")) db.createObjectStore("videos", { keyPath: "id" });
       if (!db.objectStoreNames.contains("reports")) db.createObjectStore("reports", { keyPath: "reportDate" });
+      if (!db.objectStoreNames.contains("longJobs")) db.createObjectStore("longJobs", { keyPath: "id" });
+      if (!db.objectStoreNames.contains("longChapters")) db.createObjectStore("longChapters", { keyPath: "key" });
+      if (!db.objectStoreNames.contains("longVideos")) db.createObjectStore("longVideos", { keyPath: "key" });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -192,6 +209,7 @@ function openModal(id) { document.getElementById(id).classList.remove("hidden");
 function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
 
 window.openGenerateModal = () => openModal("modal-generate");
+window.openGenerateLongModal = () => openModal("modal-generate-long");
 window.closeModal = closeModal;
 window.openYouTubeModal = () => {
   document.getElementById("yt-client-id").value = state.settings.ytClientId || "";
@@ -210,6 +228,7 @@ window.closePreview = () => {
     state.previewObjectUrl = null;
   }
   state.previewJobId = null;
+  state.previewLongTarget = null;
   closeModal("modal-preview");
 };
 
@@ -225,6 +244,7 @@ window.previewJob = async (jobId) => {
   const url = URL.createObjectURL(rec.blob);
   state.previewObjectUrl = url;
   state.previewJobId = jobId;
+  state.previewLongTarget = null;
 
   document.getElementById("preview-title").textContent = job.topic || `Short #${jobId}`;
   const vid = document.getElementById("preview-video");
@@ -272,10 +292,15 @@ window.factoryAction = async (action) => {
   } else if (action === "resume") {
     state.factoryState = "RUNNING";
     addLog("Production resumed.", "INFO", "ceo_director");
+    const pausedLong = state.longJobs.find((j) => j.status === "PAUSED");
+    if (pausedLong && !state.longQueue.includes(pausedLong.id)) {
+      state.longQueue.push(pausedLong.id);
+    }
     processQueueLoop();
   } else if (action === "stop") {
     state.factoryState = "STOPPED";
     state.queue = [];
+    state.longQueue = [];
     addLog("Production stopped by operator.", "INFO", "ceo_director");
   }
   renderHeaderState();
@@ -456,20 +481,16 @@ window.disconnectYouTube = () => {
   showToast("YouTube disconnected.");
 };
 
-async function uploadJobToYouTube(jobId) {
+async function resumableUploadToYouTube(blob, mimeType, seo, fallbackTitle, label) {
   if (!isYouTubeConnected()) {
     throw new Error("YouTube sign-in required. Open 'YouTube & AI Setup' first.");
   }
-  const job = state.jobs.find((j) => j.id === jobId);
-  const rec = await idbGet("videos", jobId);
-  if (!job || !rec?.blob) throw new Error("Video file missing");
-
-  setAgent("youtube_publisher", "WORKING", `Uploading #${jobId}...`);
+  setAgent("youtube_publisher", "WORKING", `Uploading ${label}...`);
   const metadata = {
     snippet: {
-      title: job.seo?.title || `${job.topic} #Shorts`,
-      description: job.seo?.description || job.topic,
-      tags: job.seo?.tags || ["Shorts", "Facts"],
+      title: seo?.title || fallbackTitle,
+      description: seo?.description || fallbackTitle,
+      tags: seo?.tags || ["CuriousByte", "Facts"],
       categoryId: "27",
     },
     status: {
@@ -485,8 +506,8 @@ async function uploadJobToYouTube(jobId) {
       headers: {
         Authorization: `Bearer ${state.ytToken}`,
         "Content-Type": "application/json; charset=UTF-8",
-        "X-Upload-Content-Length": String(rec.blob.size),
-        "X-Upload-Content-Type": rec.mimeType || "video/webm",
+        "X-Upload-Content-Length": String(blob.size),
+        "X-Upload-Content-Type": mimeType || "video/mp4",
       },
       body: JSON.stringify(metadata),
     }
@@ -500,14 +521,28 @@ async function uploadJobToYouTube(jobId) {
 
   const putResp = await fetch(uploadUrl, {
     method: "PUT",
-    headers: { "Content-Type": rec.mimeType || "video/webm" },
-    body: rec.blob,
+    headers: { "Content-Type": mimeType || "video/mp4" },
+    body: blob,
   });
   if (!putResp.ok) {
     const errText = await putResp.text();
     throw new Error(`Upload transfer failed (${putResp.status}): ${errText.slice(0, 140)}`);
   }
-  const uploadedData = await putResp.json();
+  return await putResp.json();
+}
+
+async function uploadJobToYouTube(jobId) {
+  const job = state.jobs.find((j) => j.id === jobId);
+  const rec = await idbGet("videos", jobId);
+  if (!job || !rec?.blob) throw new Error("Video file missing");
+
+  const uploadedData = await resumableUploadToYouTube(
+    rec.blob,
+    rec.mimeType,
+    job.seo,
+    `${job.topic} #Shorts`,
+    `#${jobId}`
+  );
   job.status = "UPLOADED";
   job.currentStage = "uploaded";
   job.uploadStatus = "uploaded";
@@ -522,11 +557,51 @@ async function uploadJobToYouTube(jobId) {
   return job.youtubeUrl;
 }
 
+async function uploadLongVideoToYouTube(longJobId, promoIdx = -1) {
+  const job = state.longJobs.find((j) => j.id === longJobId);
+  if (!job) throw new Error("Long job not found");
+  const isPromo = promoIdx >= 0;
+  const key = isPromo ? `long_${longJobId}_promo_${promoIdx}` : `long_${longJobId}`;
+  const rec = await idbGet("longVideos", key);
+  if (!rec?.blob) throw new Error("Video file missing");
+
+  const promo = isPromo ? job.promoShorts?.[promoIdx] : null;
+  const seo = isPromo ? promo?.seo : job.seo;
+  const label = isPromo ? `L#${longJobId} Promo ${promoIdx + 1}` : `Long #${longJobId}`;
+  const uploadedData = await resumableUploadToYouTube(
+    rec.blob,
+    rec.mimeType,
+    seo,
+    isPromo ? `${job.topic} #Shorts` : job.topic,
+    label
+  );
+
+  const url = isPromo
+    ? `https://youtube.com/shorts/${uploadedData.id}`
+    : `https://www.youtube.com/watch?v=${uploadedData.id}`;
+
+  if (isPromo && promo) {
+    promo.youtubeVideoId = uploadedData.id;
+    promo.youtubeUrl = url;
+  } else {
+    job.status = "UPLOADED";
+    job.youtubeVideoId = uploadedData.id;
+    job.youtubeUrl = url;
+  }
+  await idbPut("longJobs", job);
+  setAgent("youtube_publisher", "IDLE", `Uploaded ${label}`);
+  addLog(`Uploaded ${label} -> ${url}`, "SUCCESS", "youtube_publisher");
+  renderLongJobs();
+  return url;
+}
+
 window.uploadPreviewJob = async () => {
-  if (!state.previewJobId) return;
+  if (!state.previewJobId && !state.previewLongTarget) return;
   try {
     showToast("Uploading to YouTube...");
-    const url = await uploadJobToYouTube(state.previewJobId);
+    const url = state.previewLongTarget
+      ? await uploadLongVideoToYouTube(state.previewLongTarget.longJobId, state.previewLongTarget.promoIdx)
+      : await uploadJobToYouTube(state.previewJobId);
     showToast(`Uploaded: ${url}`);
   } catch (err) {
     setAgent("youtube_publisher", "ERROR", err.message);
@@ -537,7 +612,8 @@ window.uploadPreviewJob = async () => {
 
 window.triggerUploadQueue = async () => {
   const ready = state.jobs.filter((j) => j.status === "READY_FOR_UPLOAD");
-  if (!ready.length) {
+  const readyLong = state.longJobs.filter((j) => j.status === "READY_FOR_UPLOAD");
+  if (!ready.length && !readyLong.length) {
     showToast("No videos waiting in upload queue.");
     return;
   }
@@ -552,7 +628,17 @@ window.triggerUploadQueue = async () => {
       break;
     }
   }
-  if (count > 0) showToast(`Uploaded ${count} Short(s) to YouTube.`);
+  for (const lj of readyLong) {
+    try {
+      await uploadLongVideoToYouTube(lj.id, -1);
+      count++;
+    } catch (err) {
+      addLog(`Upload queue error on L#${lj.id}: ${err.message}`, "ERROR", "youtube_publisher");
+      showToast(err.message);
+      break;
+    }
+  }
+  if (count > 0) showToast(`Uploaded ${count} video(s) to YouTube.`);
 };
 
 window.generateReportNow = async () => {
@@ -755,9 +841,426 @@ async function runSingleJob(spec) {
   }
 }
 
+async function runLongVideoJob(longJobId) {
+  const job = state.longJobs.find((j) => j.id === longJobId);
+  if (!job) return;
+  const audioCtx = ensureAudioContext();
+  job.status = "IN_PROGRESS";
+  await idbPut("longJobs", job);
+  renderLongJobs();
+
+  try {
+    // Stage 1: Research & Long Script (saved in IndexedDB so refresh-resume skips re-fetching!)
+    if (!job.script || !job.assetsMeta) {
+      setRenderBanner(true, `Long #${job.id}: Researching Wikipedia article...`, 5);
+      setAgent("researcher", "WORKING", `Long research (${job.niche || "auto"})`);
+      const usedTopics = state.longJobs.filter((j) => j.id !== job.id).map((j) => j.topic);
+      const research = await researchLongTopic({
+        preferredNiche: job.niche === "Auto" ? "" : job.niche,
+        topicHint: job.topicHint,
+        usedTopics,
+      });
+      job.topic = research.title;
+      job.niche = research.niche;
+      job.sourceUrl = research.sourceUrl;
+      job.relatedSources = research.relatedSources || [];
+      setAgent("researcher", "IDLE", `Verified: ${research.title}`);
+
+      setRenderBanner(true, `Long #${job.id}: Building chapter script (${job.targetMinutes} min)...`, 12);
+      setAgent("scriptwriter", "WORKING", "Structuring chapters & beats");
+      const strategy = buildStrategy(research);
+      const longScript = generateLongScript(strategy, job.targetMinutes);
+      job.mood = strategy.mood;
+      job.script = longScript;
+      if (longScript.shortfallWarning) {
+        addLog(`Long #${job.id}: ${longScript.shortfallWarning}`, "WARNING", "scriptwriter");
+        showToast(longScript.shortfallWarning);
+      }
+      setAgent("scriptwriter", "IDLE", `${longScript.wordCount} words (${longScript.chapters.length} chapters)`);
+
+      setRenderBanner(true, `Long #${job.id}: Fetching landscape Wikimedia visuals...`, 18);
+      setAgent("visual_designer", "WORKING", "Scoring 16:9 images");
+      const allBeats = longScript.chapters.flatMap((ch) =>
+        ch.beats.map((b) => ({ ...b, chapterIndex: ch.chapterIndex }))
+      );
+      const assetsMeta = await buildLongSceneVisuals(job.niche, job.topic, allBeats, job.width);
+      // Map beat indices back to each chapter
+      let cursor = 0;
+      for (const ch of longScript.chapters) {
+        ch.assetRange = [cursor, cursor + ch.beats.length];
+        cursor += ch.beats.length;
+      }
+      job.assetsMeta = assetsMeta;
+      job.completedChapters = [];
+      job.failedChapterIndex = null;
+      await idbPut("longJobs", job);
+      setAgent("visual_designer", "IDLE", `${assetsMeta.filter((a) => a.imgUrl).length}/${assetsMeta.length} matched`);
+      renderLongJobs();
+    }
+
+    const chapters = job.script.chapters;
+    const completedSet = new Set(job.completedChapters || []);
+    const fps = state.settings.fps || 24;
+    const webCodecsOk = isWebCodecsSupported();
+
+    let renderRes = null;
+
+    if (webCodecsOk) {
+      // Stage 2: Per-chapter WebCodecs encode + IndexedDB checkpointing (resumable across page refresh!)
+      let offsetSec = 0;
+      const chapterRecords = [];
+      for (let ci = 0; ci < chapters.length; ci++) {
+        if (state.factoryState === "PAUSED" || state.factoryState === "STOPPED") {
+          job.status = state.factoryState === "PAUSED" ? "PAUSED" : "STOPPED";
+          await idbPut("longJobs", job);
+          addLog(`Long #${job.id} paused before chapter ${ci + 1}/${chapters.length}. Progress saved.`, "WARNING", "ceo_director");
+          renderLongJobs();
+          return;
+        }
+
+        const chKey = `${job.id}_ch_${ci}`;
+        if (completedSet.has(ci)) {
+          const existingRec = await idbGet("longChapters", chKey);
+          if (existingRec) {
+            chapterRecords.push(existingRec);
+            offsetSec += existingRec.durationSec;
+            continue;
+          }
+        }
+
+        const ch = chapters[ci];
+        const [startIdx, endIdx] = ch.assetRange || [0, ch.beats.length];
+        const chAssets = job.assetsMeta.slice(startIdx, endIdx);
+        const basePct = 22 + Math.round((ci / chapters.length) * 50);
+        setRenderBanner(true, `Long #${job.id}: Encoding Chapter ${ci + 1}/${chapters.length} (${ch.title})...`, basePct);
+        setAgent("video_editor", "WORKING", `Chapter ${ci + 1}/${chapters.length}: ${ch.title}`);
+
+        try {
+          const rec = await encodeLongChapterWebCodecs({
+            chapter: ch,
+            chapterAssets: chAssets,
+            voiceId: state.settings.voiceId,
+            niche: job.niche,
+            topic: job.topic,
+            mood: job.mood || "curiosity",
+            width: job.width,
+            height: job.height,
+            fps,
+            chapterStartOffsetSec: offsetSec,
+            hookText: ci === 0 ? job.script.hook : "",
+            audioCtx,
+            shouldAbort: () => state.factoryState === "PAUSED" || state.factoryState === "STOPPED",
+            onProgress: (chPct) => {
+              const overall = 22 + Math.round(((ci + chPct / 100) / chapters.length) * 50);
+              setRenderBanner(true, `Long #${job.id}: Chapter ${ci + 1}/${chapters.length} (${chPct}%)`, overall);
+            },
+            onWarning: (w) => addLog(w, "WARNING", "voice_generator"),
+          });
+
+          await idbPut("longChapters", { key: chKey, ...rec });
+          completedSet.add(ci);
+          job.completedChapters = [...completedSet].sort((a, b) => a - b);
+          job.failedChapterIndex = null;
+          await idbPut("longJobs", job);
+          chapterRecords.push(rec);
+          offsetSec += rec.durationSec;
+          addLog(`Long #${job.id}: Chapter ${ci + 1}/${chapters.length} encoded (${rec.durationSec}s).`, "INFO", "video_editor");
+          renderLongJobs();
+        } catch (chErr) {
+          if (state.factoryState === "PAUSED") {
+            job.status = "PAUSED";
+            await idbPut("longJobs", job);
+            addLog(`Long #${job.id} paused during chapter ${ci + 1}. It will restart from chapter ${ci + 1} on Resume.`, "WARNING", "ceo_director");
+            renderLongJobs();
+            return;
+          }
+          job.status = "CHAPTER_FAILED";
+          job.failedChapterIndex = ci;
+          job.lastError = chErr.message;
+          await idbPut("longJobs", job);
+          setAgent("video_editor", "ERROR", `Chapter ${ci + 1} failed: ${chErr.message}`);
+          addLog(`Long #${job.id}: Chapter ${ci + 1} failed (${chErr.message}). Use Retry Ch ${ci + 1}.`, "ERROR", "video_editor");
+          renderLongJobs();
+          return;
+        }
+      }
+
+      // Stage 3: Single-pass Mediabunny mux with sequential timestamps (Revision 1)
+      setRenderBanner(true, `Long #${job.id}: Muxing ${chapterRecords.length} chapters via Mediabunny...`, 74);
+      setAgent("video_editor", "WORKING", "Muxing chapters (Mediabunny)");
+      renderRes = await muxLongChaptersMediabunny(chapterRecords, (mPct) => {
+        setRenderBanner(true, `Long #${job.id}: Muxing final MP4 (${mPct}%)`, 74 + Math.round(mPct * 0.08));
+      });
+      setAgent("video_editor", "IDLE", `${(renderRes.blob.size / (1024 * 1024)).toFixed(2)} MB (${renderRes.muxer})`);
+    } else {
+      // Fallback when browser lacks WebCodecs
+      addLog(`Long #${job.id}: WebCodecs not supported in this browser; using MediaRecorder fallback (no cross-refresh chapter resume).`, "WARNING", "video_editor");
+      setRenderBanner(true, `Long #${job.id}: Rendering via MediaRecorder fallback...`, 40);
+      renderRes = await renderLongFallbackMediaRecorder({
+        longScript: job.script,
+        allAssets: job.assetsMeta,
+        voiceId: state.settings.voiceId,
+        niche: job.niche,
+        topic: job.topic,
+        mood: job.mood || "curiosity",
+        width: job.width,
+        height: job.height,
+        fps,
+        audioCtx,
+        shouldStop: () => state.factoryState === "STOPPED",
+        onProgress: (p) => setRenderBanner(true, `Long #${job.id}: Fallback encode (${p}%)`, 40 + Math.round(p * 0.4)),
+        onWarning: (w) => addLog(w, "WARNING", "voice_generator"),
+      });
+    }
+
+    // Store final Long Video
+    await idbPut("longVideos", { key: `long_${job.id}`, blob: renderRes.blob, mimeType: renderRes.mimeType });
+    const chapterRecs = await Promise.all(chapters.map((_, ci) => idbGet("longChapters", `${job.id}_ch_${ci}`)));
+    const totalCues = chapterRecs.reduce((a, r) => a + (r?.cuesCount || 2), 0) || Math.max(6, Math.round(renderRes.duration / 4));
+    const realPhotosCount = job.assetsMeta.filter((a) => a.imgUrl).length;
+    job.durationSeconds = renderRes.duration;
+    job.muxer = renderRes.muxer;
+    job.qc = runLongQualityControl(job, renderRes, job.width, job.height, job.assetsMeta.length, totalCues, realPhotosCount);
+    job.seo = generateLongSEO(job.niche, job.topic, job.sourceUrl, job.script, job.assetsMeta, job.relatedSources || []);
+    await idbPut("longJobs", job);
+    renderLongJobs();
+
+    // Stage 4: Build 3 vertical 9:16 Promo Shorts (stopping before the answer — Revision 6)
+    const answerChapter = chapters.find((ch) => ch.isAnswer);
+    const promoScripts = buildPromoShortsFromLongScript(job.script, job.topic);
+    job.promoShorts = [];
+    for (let pi = 0; pi < promoScripts.length; pi++) {
+      const pScript = promoScripts[pi];
+      setRenderBanner(true, `Long #${job.id}: Rendering Promo Short ${pi + 1}/3 (${pScript.angle})...`, 84 + pi * 5);
+      const pAssets = await buildSceneVisuals(job.niche, job.topic, pScript.scenes, 720);
+      try {
+        const pVoice = await synthesizeVoicesForScenes(pScript.scenes, state.settings.voiceId, audioCtx);
+        const pRender = await renderVerticalShort({
+          niche: job.niche,
+          topic: job.topic,
+          hookText: pScript.hook,
+          mood: job.mood || "curiosity",
+          assets: pAssets,
+          voiceData: pVoice,
+          audioCtx,
+          width: 720,
+          height: 1280,
+          fps: 24,
+        });
+        const pQc = runPromoShortQualityControl(pScript, pAssets, pRender, answerChapter?.narration || "");
+        const pSeo = generateSEO(job.niche, `${job.topic} (${pScript.angle})`, job.sourceUrl, pScript, pAssets);
+        await idbPut("longVideos", { key: `long_${job.id}_promo_${pi}`, blob: pRender.blob, mimeType: pRender.mimeType });
+        job.promoShorts.push({
+          index: pi,
+          angle: pScript.angle,
+          hook: pScript.hook,
+          durationSeconds: pQc.durationSeconds,
+          qc: pQc,
+          seo: pSeo,
+        });
+      } finally {
+        for (const a of pAssets) {
+          if (a.bitmap) { try { a.bitmap.close(); } catch {} }
+        }
+      }
+    }
+
+    job.status = job.qc.passed ? "READY_FOR_UPLOAD" : job.qc.needsReview ? "NEEDS_REVIEW" : "QC_REJECTED";
+    await idbPut("longJobs", job);
+    addLog(
+      `Long #${job.id} ("${job.topic}", ${job.durationSeconds}s, ${job.muxer}) + ${job.promoShorts.length} Promo Shorts completed!`,
+      job.qc.passed ? "SUCCESS" : "WARNING",
+      "ceo_director"
+    );
+    showToast(`Long #${job.id} + 3 Promo Shorts ready!`);
+
+    const shouldAutoUpload = Boolean(job.autoUpload || state.settings.autoPublish);
+    if (shouldAutoUpload && job.qc.passed && isYouTubeConnected()) {
+      try {
+        await uploadLongVideoToYouTube(job.id, -1);
+        for (const p of job.promoShorts) {
+          if (p.qc?.passed) {
+            await uploadLongVideoToYouTube(job.id, p.index);
+          }
+        }
+      } catch (uErr) {
+        addLog(`Auto-upload failed on Long #${job.id}: ${uErr.message}`, "ERROR", "youtube_publisher");
+      }
+    }
+  } catch (err) {
+    job.status = "FAILED";
+    job.lastError = err.message;
+    await idbPut("longJobs", job);
+    resetAllAgentsIdle();
+    addLog(`Long #${job.id} failed: ${err.message}`, "ERROR", "ceo_director");
+    showToast(`Long #${job.id} failed: ${err.message}`);
+  } finally {
+    setRenderBanner(false);
+    renderLongJobs();
+    renderKPIs();
+  }
+}
+
+window.submitGenerateLong = async (e) => {
+  e.preventDefault();
+  ensureAudioContext();
+  const niche = document.getElementById("long-niche").value;
+  const topicHint = document.getElementById("long-topic").value.trim();
+  const targetMinutes = Number(document.getElementById("long-duration").value) || 1;
+  const resStr = document.getElementById("long-resolution").value || "1280x720";
+  const autoUpload = Boolean(document.getElementById("long-autoupload")?.checked);
+  const [width, height] = resStr === "1920x1080" ? [1920, 1080] : [1280, 720];
+
+  closeModal("modal-generate-long");
+  const nextId = state.longJobs.reduce((mx, j) => Math.max(mx, j.id), 0) + 1;
+  const longJob = {
+    id: nextId,
+    niche: niche || "Auto",
+    topicHint,
+    topic: topicHint || "Researching...",
+    targetMinutes,
+    width,
+    height,
+    autoUpload,
+    status: "QUEUED",
+    createdAt: new Date().toISOString(),
+    durationSeconds: 0,
+    completedChapters: [],
+    failedChapterIndex: null,
+    promoShorts: [],
+    qc: null,
+    seo: null,
+    sourceUrl: "",
+  };
+  state.longJobs.unshift(longJob);
+  await idbPut("longJobs", longJob);
+  state.longQueue.push(longJob.id);
+  if (state.factoryState === "STOPPED") state.factoryState = "RUNNING";
+  addLog(`Queued Long Video #${longJob.id} (${targetMinutes} min · ${width}x${height}).`, "INFO", "ceo_director");
+  renderHeaderState();
+  renderLongJobs();
+  processQueueLoop();
+};
+
+window.resumeLongJob = (longJobId) => {
+  ensureAudioContext();
+  if (!state.longQueue.includes(longJobId)) state.longQueue.push(longJobId);
+  if (state.factoryState !== "RUNNING") state.factoryState = "RUNNING";
+  addLog(`Resuming Long Video #${longJobId} from saved chapter checkpoint.`, "INFO", "ceo_director");
+  renderHeaderState();
+  processQueueLoop();
+};
+
+window.retryLongChapter = (longJobId, chapterIdx) => {
+  const job = state.longJobs.find((j) => j.id === longJobId);
+  if (!job) return;
+  job.completedChapters = (job.completedChapters || []).filter((c) => c !== chapterIdx);
+  job.failedChapterIndex = null;
+  job.status = "QUEUED";
+  idbPut("longJobs", job).then(() => window.resumeLongJob(longJobId));
+};
+
+window.deleteLongJob = async (longJobId) => {
+  const job = state.longJobs.find((j) => j.id === longJobId);
+  if (job?.script?.chapters) {
+    for (let ci = 0; ci < job.script.chapters.length; ci++) {
+      await idbDelete("longChapters", `${longJobId}_ch_${ci}`);
+    }
+  }
+  await idbDelete("longVideos", `long_${longJobId}`);
+  for (let pi = 0; pi < 3; pi++) {
+    await idbDelete("longVideos", `long_${longJobId}_promo_${pi}`);
+  }
+  await idbDelete("longJobs", longJobId);
+  state.longJobs = state.longJobs.filter((j) => j.id !== longJobId);
+  renderLongJobs();
+  showToast(`Deleted Long Job #${longJobId}.`);
+};
+
+window.previewLongVideo = async (longJobId, promoIdx = -1) => {
+  const job = state.longJobs.find((j) => j.id === longJobId);
+  if (!job) return;
+  const key = promoIdx >= 0 ? `long_${longJobId}_promo_${promoIdx}` : `long_${longJobId}`;
+  const rec = await idbGet("longVideos", key);
+  if (!rec?.blob) {
+    showToast("Video file not found in local storage.");
+    return;
+  }
+  if (state.previewObjectUrl) URL.revokeObjectURL(state.previewObjectUrl);
+  const url = URL.createObjectURL(rec.blob);
+  state.previewObjectUrl = url;
+  state.previewJobId = null;
+  state.previewLongTarget = { longJobId, promoIdx };
+
+  const promo = promoIdx >= 0 ? job.promoShorts?.[promoIdx] : null;
+  document.getElementById("preview-title").textContent = promo
+    ? `${job.topic} — Promo #${promoIdx + 1} (${promo.angle})`
+    : `${job.topic} (16:9 Long)`;
+  const vid = document.getElementById("preview-video");
+  const statusEl = document.getElementById("preview-status");
+  const dl = document.getElementById("preview-download");
+  const ext = rec.mimeType?.includes("mp4") ? "mp4" : "webm";
+  const slug = (job.topic || `long-${longJobId}`).toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 36);
+  dl.href = url;
+  dl.download = promo ? `curious-byte-${slug}-promo-${promoIdx + 1}.${ext}` : `curious-byte-${slug}-long.${ext}`;
+
+  const seo = promo ? promo.seo : job.seo;
+  document.getElementById("preview-seo").innerHTML = `
+    <div><strong>Title:</strong> ${escapeHtml(seo?.title || job.topic)}</div>
+    <div><strong>Description length:</strong> ${(seo?.description || "").length}/5000 chars</div>
+    <div><strong>Source:</strong> <a class="btn-link" href="${escapeHtml(job.sourceUrl || "#")}" target="_blank" rel="noopener">Wikipedia</a></div>
+  `;
+  statusEl.textContent = "Loading video stream...";
+  vid.onloadedmetadata = () => {
+    statusEl.textContent = `Ready: ${vid.videoWidth}x${vid.videoHeight} (${vid.duration.toFixed(1)}s · ${(rec.blob.size / (1024 * 1024)).toFixed(2)} MB)`;
+  };
+  vid.src = url;
+  vid.load();
+  openModal("modal-preview");
+  vid.play().catch(() => { statusEl.textContent = "Ready — press play above"; });
+};
+
+function renderLongJobs() {
+  const tbody = document.getElementById("long-jobs-tbody");
+  if (!tbody) return;
+  tbody.innerHTML = state.longJobs.map((j) => {
+    const totalCh = j.script?.chapters?.length || 0;
+    const doneCh = (j.completedChapters || []).length;
+    const qcText = j.qc
+      ? `${j.qc.statusLabel || (j.qc.passed ? "PASS" : "FAIL")}${j.qc.warnings?.length ? " (Warn)" : ""}`
+      : "Pending";
+    const promoBtns = (j.promoShorts || [])
+      .map((p) => `<button class="btn btn-control btn-sm" onclick="previewLongVideo(${j.id}, ${p.index})">P${p.index + 1}</button>`)
+      .join(" ");
+    const prevBtn = ["READY_FOR_UPLOAD", "UPLOADED", "QC_REJECTED", "NEEDS_REVIEW"].includes(j.status)
+      ? `<button class="btn btn-control btn-sm" onclick="previewLongVideo(${j.id}, -1)">Preview</button>`
+      : "";
+    const resumeBtn = j.status === "PAUSED"
+      ? `<button class="btn btn-primary btn-sm" onclick="resumeLongJob(${j.id})">Resume</button>`
+      : "";
+    const retryChBtn = j.status === "CHAPTER_FAILED" && j.failedChapterIndex !== null
+      ? `<button class="btn btn-control btn-sm" onclick="retryLongChapter(${j.id}, ${j.failedChapterIndex})">Retry Ch ${j.failedChapterIndex + 1}</button>`
+      : "";
+    const delBtn = j.status !== "IN_PROGRESS"
+      ? `<button class="btn btn-quiet btn-sm" onclick="deleteLongJob(${j.id})">Delete</button>`
+      : "";
+    return `
+      <tr>
+        <td>L#${j.id}</td>
+        <td><strong>${escapeHtml(j.topic)}</strong><br /><span class="muted-note">${escapeHtml(j.niche)} · ${j.width}×${j.height} (${j.targetMinutes}m)</span></td>
+        <td><span class="status-chip jc-${escapeHtml(j.status)}">${escapeHtml(formatStatusLabel(j.status))}</span> <span class="muted-note">${totalCh ? `(${doneCh}/${totalCh} ch)` : ""}</span></td>
+        <td>${j.durationSeconds ? `${j.durationSeconds}s` : "--"}</td>
+        <td>${escapeHtml(qcText)}</td>
+        <td><div class="row-actions">${promoBtns || "--"}</div></td>
+        <td><div class="row-actions">${prevBtn}${resumeBtn}${retryChBtn}${delBtn}</div></td>
+      </tr>
+    `;
+  }).join("");
+}
+
 async function processQueueLoop() {
   if (state.isProcessing || state.factoryState !== "RUNNING") return;
-  if (!state.queue.length) {
+  if (!state.queue.length && !state.longQueue.length) {
     state.factoryState = "STOPPED";
     renderHeaderState();
     return;
@@ -765,10 +1268,15 @@ async function processQueueLoop() {
   state.isProcessing = true;
   renderHeaderState();
   try {
-    while (state.factoryState === "RUNNING" && state.queue.length > 0) {
-      const nextSpec = state.queue.shift();
-      renderKPIs();
-      await runSingleJob(nextSpec);
+    while (state.factoryState === "RUNNING" && (state.queue.length > 0 || state.longQueue.length > 0)) {
+      if (state.longQueue.length > 0) {
+        const nextLongId = state.longQueue.shift();
+        await runLongVideoJob(nextLongId);
+      } else if (state.queue.length > 0) {
+        const nextSpec = state.queue.shift();
+        renderKPIs();
+        await runSingleJob(nextSpec);
+      }
     }
   } finally {
     state.isProcessing = false;
@@ -938,6 +1446,7 @@ window.refreshUI = () => {
   renderAgents();
   renderLogs();
   renderJobs();
+  renderLongJobs();
 };
 
 window.addEventListener("DOMContentLoaded", async () => {
@@ -966,6 +1475,14 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   }
   state.jobs = savedJobs.sort((a, b) => b.id - a.id);
+  const savedLongJobs = await idbGetAll("longJobs");
+  for (const lj of savedLongJobs) {
+    if (lj.status === "IN_PROGRESS" || lj.status === "QUEUED") {
+      lj.status = "PAUSED";
+      await idbPut("longJobs", lj);
+    }
+  }
+  state.longJobs = savedLongJobs.sort((a, b) => b.id - a.id);
   state.reports = (await idbGetAll("reports")).sort((a, b) => b.reportDate.localeCompare(a.reportDate));
 
   populatePolicyInputs();

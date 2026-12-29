@@ -49,6 +49,7 @@
         <button id="btn-stop" class="btn btn-quiet" onclick="factoryAction('stop')">Stop</button>
         <div class="divider-v" aria-hidden="true"></div>
         <button id="btn-generate" class="btn btn-primary" onclick="openGenerateModal()">Generate Short</button>
+        <button id="btn-generate-long" class="btn btn-control" onclick="openGenerateLongModal()">Generate Long</button>
         <button id="btn-upload-queue" class="btn btn-control" onclick="triggerUploadQueue()">Upload Queue</button>
         <button id="btn-reports" class="btn btn-control" onclick="openReportsModal()">Reports</button>
       </div>
@@ -231,6 +232,30 @@
         </table>
       </div>
     </section>
+
+    <!-- Long Video & Promo Shorts Ledger -->
+    <section class="panel history-panel">
+      <div class="panel-head">
+        <h2>Long Video (16:9) &amp; 3 Promo Shorts</h2>
+        <span class="meta-text">WebCodecs + Mediabunny · Resumable per chapter</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Topic &amp; mode</th>
+              <th>Status &amp; chapters</th>
+              <th>Duration</th>
+              <th>QC</th>
+              <th>Promo Shorts</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="long-jobs-tbody"></tbody>
+        </table>
+      </div>
+    </section>
   </div>
 
   <!-- Generate Video Modal -->
@@ -264,6 +289,61 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-control" onclick="closeModal('modal-generate')">Cancel</button>
           <button type="submit" class="btn btn-primary">Start Production</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Generate Long Video Modal -->
+  <div id="modal-generate-long" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Generate Long Video (16:9)</h3>
+        <button class="btn-close" onclick="closeModal('modal-generate-long')" aria-label="Close">&times;</button>
+      </div>
+      <form onsubmit="submitGenerateLong(event)">
+        <div class="field-col">
+          <label for="long-niche">Niche (auto for balanced rotation)</label>
+          <select id="long-niche">
+            <option value="">Auto-select best niche</option>
+            <option value="Interesting Facts">Interesting Facts</option>
+            <option value="Science">Science</option>
+            <option value="Technology">Technology</option>
+            <option value="History">History</option>
+            <option value="Psychology">Psychology</option>
+            <option value="Amazing Knowledge">Amazing Knowledge</option>
+          </select>
+        </div>
+        <div class="field-col">
+          <label for="long-topic">Topic hint (optional)</label>
+          <input type="text" id="long-topic" placeholder="Apollo Guidance Computer" />
+        </div>
+        <div class="field-col">
+          <label for="long-duration">Target duration (max 8:00)</label>
+          <select id="long-duration">
+            <option value="1" selected>1 minute (Test mode)</option>
+            <option value="4">4 minutes</option>
+            <option value="6">6 minutes</option>
+            <option value="8">8 minutes (Max)</option>
+          </select>
+        </div>
+        <div class="field-col">
+          <label for="long-resolution">Horizontal 16:9 resolution</label>
+          <select id="long-resolution">
+            <option value="1280x720" selected>1280×720 (HD · Mobile &amp; Fast)</option>
+            <option value="1920x1080">1920×1080 (Full HD)</option>
+          </select>
+        </div>
+        <p class="muted-note">
+          Creates 1 horizontal 16:9 video per chapter (resumable across refresh) + 3 non-spoiler vertical 9:16 Promo Shorts.
+        </p>
+        <label class="checkbox-row">
+          <input type="checkbox" id="long-autoupload" />
+          <span>Upload to YouTube automatically after QC passes</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-control" onclick="closeModal('modal-generate-long')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Start Long Production</button>
         </div>
       </form>
     </div>
@@ -333,6 +413,6 @@
   </div>
 
   <div id="toast-area" class="toast-area"></div>
-  <script type="module" src="./app.js?v=12"></script>
+  <script type="module" src="./app.js?v=22"></script>
 </body>
 </html>

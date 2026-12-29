@@ -1,4 +1,4 @@
-const CACHE_NAME = "curious-byte-web-v12";
+const CACHE_NAME = "curious-byte-web-v22";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
